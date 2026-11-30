@@ -6,7 +6,8 @@ import { parseArgs } from "node:util";
 import { pathToFileURL, URL } from "node:url";
 import { checkReplayTools, exampleDir, initialize, loadDemo, readJson, readRegistration, recordingTools, sha } from "./local-console/setup.mjs";
 import { readResultTemplate } from "./result-template.mjs";
-import { accessOptions, loadConsoleAccess, withLogout } from "./local-console/access.mjs";
+import { accessOptions, loadConsoleAccess } from "./local-console/access-settings.mjs";
+import { withLogout } from "./local-console/mfa-pages.mjs";
 
 const help = `Lakda ローカル E2E プラットフォーム
 
@@ -116,7 +117,7 @@ async function main(){
     const handler=async(req,res)=>{
       const send=(code,type,data)=>{
         if (consoleAccess.authorize && type.startsWith("text/html") && typeof data === "string") {
-          data = withLogout(data);
+          data = withLogout(data, consoleAccess.hasFactors);
         }
         return res.writeHead(code,{"Content-Type":type,"Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
           "Content-Security-Policy":"frame-ancestors 'none'; form-action 'self'; base-uri 'self'"}).end(data);

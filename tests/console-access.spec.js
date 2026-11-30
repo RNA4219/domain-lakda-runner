@@ -10,7 +10,7 @@ import { join, relative, resolve } from "node:path";
 import { URL, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { Secret, TOTP } from "otpauth";
-import { accessOptions, loadConsoleAccess } from "../scripts/local-console/access.mjs";
+import { accessOptions, loadConsoleAccess } from "../scripts/local-console/access-settings.mjs";
 import { aggregate, discover } from "../scripts/e2e-ci-results.mjs";
 
 const exec = promisify(execFile);
@@ -59,6 +59,40 @@ async function registeredProduct(dir) {
   return config;
 }
 
+async function testCertificate(secrets) {
+  const cert = join(secrets, "cert.pem"), key = join(secrets, "key.pem");
+  const openssl = process.platform === "win32" ? join(process.env.ProgramFiles, "Git/usr/bin/openssl.exe") : "openssl";
+  await exec(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+    "-keyout", key, "-out", cert]);
+  return { cert, key };
+}
+
+async function withConsole({ config, port, credentials, cert, key, sso, auth }, check) {
+  const child = spawn(process.execPath, ["--import", pathToFileURL(resolve("tests/fixtures/console-google.mjs")).href,
+    "scripts/e2e-local-console.mjs", "--config", config, "--port", String(port), sso ? "--sso" : "--no-sso", auth ? "--auth" : "--no-auth"], {
+    env: { ...process.env, LAKDA_CONSOLE_CREDENTIALS: credentials, LAKDA_CONSOLE_TLS_CERT: cert, LAKDA_CONSOLE_TLS_KEY: key }, windowsHide: true });
+  const closed = once(child, "close");
+  let output = "";
+  child.stderr.on("data", bytes => { output += bytes; });
+  try {
+    await Promise.race([once(child.stdout, "data"), closed.then(() => { throw Error("Console exited: " + output); })]);
+    await check();
+  } finally { child.kill(); await closed; }
+}
+
+async function googleCallback(api, origin, sub, invalid = "") {
+  const begin = await api.get(origin + "/auth/google", { maxRedirects: 0 });
+  const dest = new URL(begin.headers().location);
+  expect(dest.origin).toBe("https://accounts.google.com");
+  expect(dest.searchParams.get("redirect_uri")).toBe(origin + "/auth/google/callback");
+  expect(dest.searchParams.get("code_challenge_method")).toBe("S256");
+  const url = new URL("/auth/google/callback", origin);
+  url.searchParams.set("state", invalid === "state" ? "wrong" : dest.searchParams.get("state"));
+  url.searchParams.set("code", Buffer.from(JSON.stringify({ sub, invalid, nonce: invalid === "nonce" ? "other" : dest.searchParams.get("nonce"),
+    challenge: dest.searchParams.get("code_challenge") })).toString("base64url"));
+  return api.get(url.href, { maxRedirects: 0 });
+}
+
 test("省略時は両方オフ。設定値の型、未知のキー、認証に必要な設定を検証する", async () => {
   expect(accessOptions()).toEqual({ sso: false, auth: false });
   expect((await loadConsoleAccess(accessOptions(), 80)).origin).toBe("http://127.0.0.1");
@@ -75,10 +109,7 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
   const secrets = await mkdtemp(join(tmpdir(), "lakda-console-test-"));
   try {
     const config = await registeredProduct(dir);
-    const cert = join(secrets, "cert.pem"), key = join(secrets, "key.pem");
-    const openssl = process.platform === "win32" ? join(process.env.ProgramFiles, "Git/usr/bin/openssl.exe") : "openssl";
-    await exec(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
-      "-keyout", key, "-out", cert]);
+    const { cert, key } = await testCertificate(secrets);
     const secret = new Secret({ size: 20 }), totp = new TOTP({ secret });
     for (const [sso, auth] of [[false, false], [true, false], [false, true], [true, true]]) {
       await test.step("sso=" + sso + ", auth=" + auth, async () => {
@@ -91,15 +122,8 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
         const origin = (sso || auth ? "https://localhost:" : "http://127.0.0.1:") + port;
         const credentials = join(secrets, "operator-" + sso + "-" + auth + ".json");
         await save(credentials, { googleClientId: "fixture-client", googleClientSecret: "fixture-client-secret", googleSubject: "operator", totpSecret: secret.base32 });
-        const child = spawn(process.execPath, ["--import", pathToFileURL(resolve("tests/fixtures/console-google.mjs")).href,
-          "scripts/e2e-local-console.mjs", "--config", config, "--port", String(port), sso ? "--sso" : "--no-sso", auth ? "--auth" : "--no-auth"], {
-          env: { ...process.env, LAKDA_CONSOLE_CREDENTIALS: credentials, LAKDA_CONSOLE_TLS_CERT: cert, LAKDA_CONSOLE_TLS_KEY: key }, windowsHide: true });
-        const closed = once(child, "close");
-        let output = "";
-        child.stderr.on("data", bytes => { output += bytes; });
         const context = await browser.newContext({ ignoreHTTPSErrors: true });
-        try {
-          await Promise.race([once(child.stdout, "data"), closed.then(() => { throw Error("Console exited: " + output); })]);
+        try { await withConsole({ config, port, credentials, cert, key, sso, auth }, async () => {
           const page = await context.newPage(), api = context.request;
           if (sso || auth) {
             expect((await api.get(origin + "/api/suites")).status()).toBe(401);
@@ -109,23 +133,12 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
             const postCode = code => api.post(origin + "/auth/totp", { headers: { Origin: origin }, form: { code }, maxRedirects: 0 });
             if (sso) {
               expect((await postCode(totp.generate())).status()).toBe(auth ? 401 : 404);
-              async function callback(sub, invalid = "") {
-                const begin = await api.get(origin + "/auth/google", { maxRedirects: 0 });
-                const dest = new URL(begin.headers().location);
-                expect(dest.origin).toBe("https://accounts.google.com");
-                expect(dest.searchParams.get("redirect_uri")).toBe(origin + "/auth/google/callback");
-                expect(dest.searchParams.get("code_challenge_method")).toBe("S256");
-                const url = new URL("/auth/google/callback", origin);
-                url.searchParams.set("state", invalid === "state" ? "wrong" : dest.searchParams.get("state"));
-                url.searchParams.set("code", Buffer.from(JSON.stringify({ sub, nonce: invalid === "nonce" ? "other" : dest.searchParams.get("nonce"),
-                  challenge: dest.searchParams.get("code_challenge") })).toString("base64url"));
-                return api.get(url.href, { maxRedirects: 0 });
+              for (const invalid of ["state", "nonce", "iat", "aud", "auth_time", "at_hash"]) {
+                expect((await googleCallback(api, origin, "operator", invalid)).status()).toBe(401);
               }
-              expect((await callback("operator", "state")).status()).toBe(401);
-              expect((await callback("operator", "nonce")).status()).toBe(401);
-              expect((await callback("other")).status()).toBe(401);
-              expect((await callback("operator")).status()).toBe(303);
-              if (auth) expect((await api.get(origin + "/api/suites")).status()).toBe(401);
+              expect((await googleCallback(api, origin, "other")).status()).toBe(401);
+              expect((await googleCallback(api, origin, "operator")).status()).toBe(303);
+              if (auth) expect((await api.get(origin + "/api/suites")).status()).toBe(403);
             } else expect((await api.get(origin + "/auth/google", { maxRedirects: 0 })).status()).toBe(404);
             if (auth) {
               await page.goto(origin + "/auth/login");
@@ -155,13 +168,86 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
             expect((await api.get(origin + "/api/suites")).status()).toBe(401);
             expect((await api.get(origin + "/api/suites", { headers: { Cookie: cookie.name + "=" + cookie.value } })).status()).toBe(401);
           } else await expect(page.getByRole("button", { name: "ログアウト" })).toHaveCount(0);
-        } finally {
-          child.kill(); await closed; await context.close();
-        }
+        }); } finally { await context.close(); }
       });
     }
   } finally {
     await rm(secrets, { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("2人が別々に登録し、本人の回復コードだけを消費・再発行して Auth 単独でも再ログインできる", async ({ browser }) => {
+  test.setTimeout(90_000);
+  await mkdir(resolve(".lakda"), { recursive: true });
+  const product = await mkdtemp(resolve(".lakda", "console-enroll-"));
+  const secrets = await mkdtemp(join(tmpdir(), "lakda-enroll-"));
+  const contexts = [];
+  async function client() {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    contexts.push(context);
+    return context;
+  }
+  try {
+    const config = await registeredProduct(product), tls = await testCertificate(secrets);
+    const credentials = join(secrets, "users.json"), port = await freePort(), origin = "https://localhost:" + port;
+    await save(credentials, { googleClientId: "fixture-client", googleClientSecret: "fixture-client-secret",
+      operators: [{ id: "alice", googleSubject: "first-sub" }, { id: "bob", googleSubject: "second-sub" }] });
+    let replacement;
+    const postRecovery = (ctx, code, operator) => ctx.request.post(origin + "/auth/mfa/recovery", {
+      headers: { Origin: origin }, form: operator ? { code, operator } : { code }, maxRedirects: 0 });
+    await withConsole({ config, port, credentials, ...tls, sso: true, auth: true }, async () => {
+      async function enroll(sub) {
+        const ctx = await client(), page = await ctx.newPage();
+        expect((await googleCallback(ctx.request, origin, sub)).headers().location).toBe("/web/security");
+        const blocked = await ctx.request.get(origin + "/api/suites");
+        expect(blocked.status()).toBe(403);
+        expect((await blocked.json()).details.mfa).toBe("enrollment_required");
+        expect((await ctx.request.post(origin + "/web/security/totp/start", { headers: { Origin: origin }, form: {} })).status()).toBe(403);
+        await page.goto(origin + "/web/security");
+        await page.getByRole("button", { name: "登録を開始" }).click();
+        await expect(page.getByRole("img", { name: "認証アプリ登録用 QR コード" })).toHaveAttribute("src", /^data:image\/png;base64,/);
+        const seed = await page.locator("code").innerText();
+        await page.getByLabel("認証アプリの6桁のコード").fill(new TOTP({ secret: seed }).generate());
+        await page.getByRole("button", { name: "登録を確定" }).click();
+        await expect(page.getByRole("heading", { name: "回復コードを保存" })).toBeVisible();
+        const codes = await page.locator("li code").allInnerTexts();
+        expect(new Set(codes).size).toBe(10);
+        expect((await ctx.request.get(origin + "/api/suites")).status()).toBe(200);
+        return { ctx, codes, seed };
+      }
+      const alice = await enroll("first-sub"), bob = await enroll("second-sub");
+      expect(alice.seed === bob.seed).toBe(false);
+      const next = await client();
+      expect((await googleCallback(next.request, origin, "first-sub")).headers().location).toBe("/auth/mfa");
+      expect((await postRecovery(next, bob.codes[0])).status()).toBe(401);
+      expect((await postRecovery(next, alice.codes[0])).status()).toBe(303);
+      const retry = await client();
+      await googleCallback(retry.request, origin, "first-sub");
+      expect((await postRecovery(retry, alice.codes[0])).status()).toBe(401);
+      const settings = await next.newPage();
+      await settings.goto(origin + "/web/security");
+      await settings.getByLabel("認証コードまたは回復コード").fill(alice.codes[1]);
+      await settings.getByRole("button", { name: "回復コードを再発行" }).click();
+      await expect(settings.locator("li code")).toHaveCount(10);
+      replacement = await settings.locator("li code").first().innerText();
+      expect((await alice.ctx.request.get(origin + "/api/suites")).status()).toBe(401);
+      expect((await bob.ctx.request.get(origin + "/api/suites")).status()).toBe(200);
+      await googleCallback(retry.request, origin, "first-sub");
+      expect((await postRecovery(retry, alice.codes[2])).status()).toBe(401);
+    });
+    await withConsole({ config, port, credentials, ...tls, sso: false, auth: true }, async () => {
+      const next = await client(), page = await next.newPage();
+      await page.goto(origin + "/auth/login");
+      await page.getByRole("link", { name: "認証アプリを使えない場合" }).click();
+      await page.getByLabel("利用者 ID").fill("alice");
+      await page.getByLabel("回復コード").fill(replacement);
+      await page.getByRole("button", { name: "ログイン" }).click();
+      expect((await next.request.get(origin + "/api/suites")).status()).toBe(200);
+    });
+  } finally {
+    for (const context of contexts) await context.close();
+    await rm(secrets, { recursive: true, force: true });
+    await rm(product, { recursive: true, force: true });
   }
 });
