@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer";
 import { URL, URLSearchParams } from "node:url";
 import { Secret } from "otpauth";
 import { authPage, loginPath, settingsPath, proofPath, recoveryPath, startPath, confirmPath, renewPath,
-  googleLink, logoutForm, retryLink, proofPage, settingsPage, enrollPage, recoveryCodesPage } from "./mfa-pages.mjs";
+  googleLoginPage, logoutForm, retryLink, proofPage, settingsPage, enrollPage, recoveryCodesPage } from "./mfa-pages.mjs";
 
 async function readForm(req) {
   if (req.headers["content-type"]?.split(";")[0] !== "application/x-www-form-urlencoded") return null;
@@ -29,6 +29,7 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
     for (const [key, entry] of sessions) if (entry.expires <= now) sessions.delete(key);
     const cookie = (req.headers.cookie ?? "").split(";").map(part => part.trim()).find(part => part.startsWith(cookieName + "="));
     const id = cookie?.slice(cookieName.length + 1);
+    const loginNonce = /^login\.([A-Za-z0-9_-]{43})$/.exec(id ?? "")?.[1];
     const session = sessions.get(id);
     function current() {
       return session && sessions.get(id) === session && clock() < session.expires &&
@@ -41,8 +42,11 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", path.includes("callback") ? "no-referrer" : "same-origin");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Content-Security-Policy", "default-src 'none'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
-    const page = (status, body) => res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(authPage(body));
+    const googleForm = google && [loginPath, "/auth/google"].includes(path);
+    const formOrigins = googleForm ? "'self' https://accounts.google.com" : "'self'";
+    res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'self'; font-src 'self'; form-action " + formOrigins + "; frame-ancestors 'none'; base-uri 'none'");
+    const html = (status, document) => res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(document);
+    const page = (status, body) => html(status, authPage(body, status));
     const redirect = location => res.writeHead(303, { Location: location }).end();
     const setCookie = (value, seconds) => res.setHeader("Set-Cookie", cookieName + "=" + value + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=" + seconds);
     function issue(stage, data, expires) {
@@ -62,8 +66,20 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
     } else if (req.method === "GET" && path === loginPath) {
       if (ready) page(200, '<a href="/">コンソールを開く</a>' + logoutForm);
       else if (next !== loginPath) redirect(next);
-      else page(200, google ? googleLink : proofPage(false, needsId));
-    } else if (google && req.method === "GET" && path === "/auth/google") {
+      else if (google) {
+        // Unauthenticated page views must not consume slots in the bounded session store.
+        const csrf = active?.csrf ?? loginNonce ?? random();
+        if (!active) setCookie("login." + csrf, 300);
+        html(200, googleLoginPage(csrf));
+      } else page(200, proofPage(false, needsId));
+    } else if (google && ["GET", "POST"].includes(req.method) && path === "/auth/google") {
+      if (req.method === "POST") {
+        const form = await readForm(req);
+        const csrf = active?.stage === "google" && current() ? active.csrf : loginNonce;
+        if (!csrf || form?.get("csrf") !== csrf) {
+          page(403, "ログイン画面を開き直してください。" + retryLink); return false;
+        }
+      }
       const { attempt, location } = google.begin();
       if (issue("google", { attempt }, now + 300_000)) redirect(location);
     } else if (google && req.method === "GET" && path === "/auth/google/callback") {
@@ -91,7 +107,7 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
       if (path === startPath && active.stage === "enroll") {
         const seed = new Secret({ size: 20 }).base32;
         active.seed = seed;
-        page(200, await enrollPage(active.user, seed, active.csrf)); return false;
+        page(200, enrollPage(active.user, seed, active.csrf)); return false;
       }
       const confirm = path === confirmPath && active.stage === "enroll" && active.seed;
       if (!confirm && !(path === renewPath && ready)) { page(403, retryLink); return false; }
@@ -105,10 +121,10 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
     } else if (factors && req.method === "GET" && [proofPath, recoveryPath].includes(path)) {
       if (ready) redirect("/");
       else if (google && active?.stage !== "totp") redirect(next);
-      else page(200, proofPage(path === recoveryPath, needsId));
+      else page(200, proofPage(path === recoveryPath, needsId, active?.stage === "totp"));
     } else if (factors && req.method === "POST" && ["/auth/totp", proofPath, recoveryPath].includes(path)) {
       const form = await readForm(req);
-      if (google && (active?.stage !== "totp" || !current())) { page(401, googleLink); return false; }
+      if (google && (active?.stage !== "totp" || !current())) { page(401, "Google でログインしてください。" + retryLink); return false; }
       const user = google ? active.user : needsId ? form?.get("operator") : operators[0].id;
       const status = ids.has(user) && factors.status(user);
       if (!status?.enrolled || !form) { page(401, "入力を確認してください。" + retryLink); return false; }

@@ -1,5 +1,11 @@
 # Third-Party Notices
 
+## コンソールの認証画面
+
+Google ログイン、二要素認証、回復コードの HTML は Local AI Portal の `login.rs`、`mfa.rs`、`mfa/qr.rs` から移植した。製品名、フォーム送信先、操作説明は Lakda に合わせている。[元のテンプレート](https://github.com/jimoto-no-llm/website/tree/9f1d8da2ae5eca0053f5e8723f6b5416fa9addc3/crates/portal-server/src/web_http)
+
+`vendor/portal-auth-ui` にはポータル配信版の `article.css`、`fonts.css`、`mfa.css` と Noto Sans JP を収録する。Noto Sans JP のライセンスは SIL Open Font License 1.1。[ポータルのフロントエンド](https://github.com/jimoto-no-llm/website-frontend/tree/9f72fe1ec54f456c1eaa938c80a719ca6782ee59)・[フォントのライセンス原文](vendor/portal-auth-ui/fonts/noto-sans-jp-OFL.txt)
+
 ## システム構成図
 
 構成図の画面、入力モデル、注文管理の見本は ai-yori-murasaki のコミット `e9a2ca5073abf65fbc286e2c496653768e01bffb` を基にしている。Lakda のナビゲーション、単体 HTML への同梱とテスト結果へのリンクを追加した。Copyright (c) 2026 RNA4219。[移植元](https://github.com/RNA4219/ai-yori-murasaki/tree/e9a2ca5073abf65fbc286e2c496653768e01bffb/ai_yori_murasaki/web)・[MIT ライセンス原文](vendor/architecture/LICENSE)

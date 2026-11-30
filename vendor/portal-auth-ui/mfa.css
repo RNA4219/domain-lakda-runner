@@ -1,0 +1,27 @@
+/* ログイン画面の配色と部品を使い、認証フォームを小さい画面にも収める。 */
+body.login-page .mfa-card { overflow-wrap: anywhere; }
+.mfa-card h2 { font-size: 1rem; margin-block: 1.5rem .5rem; }
+.mfa-card p, .mfa-card li, .mfa-card figcaption { font-size: .875rem; line-height: 1.7; }
+.mfa-card figure { margin: 1rem 0; }
+.mfa-card figure svg { display: block; width: 100%; max-width: 20rem; height: auto; margin-inline: auto; }
+.mfa-card figcaption { margin-top: .75rem; color: var(--muted); }
+.mfa-card pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; font-size: .875rem; }
+.mfa-card .login-form label { display: block; font-size: .875rem; }
+.mfa-card .login-form input:not([type="hidden"]) {
+  display: block; width: 100%; min-height: 48px; margin-block: .5rem 1rem; padding: .75rem;
+  font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: .5rem;
+}
+.mfa-card .login-form input:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.mfa-card .mfa-recovery { padding-left: 1.25rem; }
+.mfa-card .mfa-recovery li { margin-block: .5rem; }
+body.login-page a.mfa-skip {
+  display: block; width: 100%; min-height: 48px; margin: 0; padding: 12px 28px;
+  font-family: inherit; font-size: 15px; font-weight: 600; letter-spacing: .02em;
+  line-height: 1.5; text-align: center; text-decoration: none; color: #ffffff;
+  background: var(--btn-bg); border: 1px solid var(--btn-border); border-radius: 999px;
+}
+body.login-page a.mfa-skip:hover { background: var(--btn-hover); }
+@media (forced-colors: active) {
+  .mfa-card .login-form input { border-color: CanvasText; }
+  body.login-page a.mfa-skip { background: CanvasText; color: Canvas; border-color: CanvasText; }
+}

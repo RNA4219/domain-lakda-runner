@@ -10,6 +10,7 @@ import { join, relative, resolve } from "node:path";
 import { URL, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { Secret, TOTP } from "otpauth";
+import QRCode from "qrcode";
 import { accessOptions, loadConsoleAccess } from "../scripts/local-console/access-settings.mjs";
 import { aggregate, discover } from "../scripts/e2e-ci-results.mjs";
 
@@ -93,6 +94,33 @@ async function googleCallback(api, origin, sub, invalid = "") {
   return api.get(url.href, { maxRedirects: 0 });
 }
 
+async function checkPortalLayout(page, name) {
+  const card = page.locator("body.login-page > main.login-main > section.login-card");
+  await expect(card.locator("h1.login-title")).toBeVisible();
+  await expect(card.locator(".login-brand")).toHaveText("Lakda");
+  await expect(card.locator("form.login-form button.login-submit").first()).toBeVisible();
+  for (const [width, height] of [[1280, 800], [390, 844], [320, 640]]) {
+    await page.setViewportSize({ width, height });
+    const layout = await card.evaluate(async el => {
+      const doc = el.ownerDocument;
+      await doc.fonts.ready;
+      const rect = el.getBoundingClientRect();
+      return { cardWidth: rect.width, center: rect.left + rect.width / 2,
+        viewport: doc.documentElement.clientWidth, scrollWidth: doc.documentElement.scrollWidth,
+        fontLoaded: [...doc.fonts].some(face => face.family.includes("Noto Sans JP") && !face.family.includes("Fallback") && face.status === "loaded") };
+    });
+    expect(layout.fontLoaded).toBe(true);
+    expect(layout.cardWidth).toBeLessThanOrEqual(440);
+    expect(layout.center).toBeCloseTo(layout.viewport / 2, 0);
+    expect(layout.scrollWidth).toBe(layout.viewport);
+    if (width !== 320) {
+      const file = test.info().outputPath(name + "-" + width + ".png");
+      await page.screenshot({ path: file });
+      await test.info().attach(name + "-" + width, { path: file, contentType: "image/png" });
+    }
+  }
+}
+
 test("省略時は両方オフ。設定値の型、未知のキー、認証に必要な設定を検証する", async () => {
   expect(accessOptions()).toEqual({ sso: false, auth: false });
   expect((await loadConsoleAccess(accessOptions(), 80)).origin).toBe("http://127.0.0.1");
@@ -132,6 +160,20 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
             await expect(page).toHaveURL(origin + "/auth/login");
             const postCode = code => api.post(origin + "/auth/totp", { headers: { Origin: origin }, form: { code }, maxRedirects: 0 });
             if (sso) {
+              if (!auth) {
+                await checkPortalLayout(page, "google-login");
+                const styles = await api.get(origin + "/assets/article.css");
+                expect(hash(await styles.body())).toBe("2ef10d761eb5d3ca5847659931d594191207025f2bedc8749abc4765d8dbdfac");
+                expect((await api.get(origin + "/assets/fonts/noto-sans-jp-" + "0".repeat(64) + ".woff2")).status()).toBe(404);
+                const csrf = await page.locator('input[name="csrf"]').inputValue();
+                const start = (site, token) => api.post(origin + "/auth/google", { headers: { Origin: site }, form: { csrf: token }, maxRedirects: 0 });
+                expect((await start("https://example.invalid", csrf)).status()).toBe(403);
+                expect((await start(origin, "invalid")).status()).toBe(403);
+                await page.route("https://accounts.google.com/**", route => route.fulfill({ contentType: "text/html", body: "Google fixture" }));
+                await page.getByRole("button", { name: "Googleでログイン" }).click();
+                await expect(page).toHaveURL(/^https:\/\/accounts\.google\.com\//);
+                expect((await start(origin, csrf)).status()).toBe(403);
+              }
               expect((await postCode(totp.generate())).status()).toBe(auth ? 401 : 404);
               for (const invalid of ["state", "nonce", "iat", "aud", "auth_time", "at_hash"]) {
                 expect((await googleCallback(api, origin, "operator", invalid)).status()).toBe(401);
@@ -142,6 +184,7 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
             } else expect((await api.get(origin + "/auth/google", { maxRedirects: 0 })).status()).toBe(404);
             if (auth) {
               await page.goto(origin + "/auth/login");
+              if (!sso) await checkPortalLayout(page, "authenticator");
               expect((await postCode("invalid")).status()).toBe(401);
               const code = totp.generate();
               await page.getByLabel("認証アプリの6桁のコード").fill(code);
@@ -204,14 +247,36 @@ test("2人が別々に登録し、本人の回復コードだけを消費・再�
         expect(blocked.status()).toBe(403);
         expect((await blocked.json()).details.mfa).toBe("enrollment_required");
         expect((await ctx.request.post(origin + "/web/security/totp/start", { headers: { Origin: origin }, form: {} })).status()).toBe(403);
+        await page.setViewportSize({ width: 320, height: 640 });
         await page.goto(origin + "/web/security");
         await page.getByRole("button", { name: "登録を開始" }).click();
-        await expect(page.getByRole("img", { name: "認証アプリ登録用 QR コード" })).toHaveAttribute("src", /^data:image\/png;base64,/);
-        const seed = await page.locator("code").innerText();
+        const qr = page.getByRole("img", { name: "認証アプリ登録用 QR コード" });
+        await expect(qr).toHaveAttribute("viewBox", /^0 0 \d+ \d+$/);
+        const seed = await page.locator("pre").innerText();
+        const account = await page.locator("ol code").innerText();
+        const uri = new TOTP({ issuer: "Lakda", label: account.slice("Lakda ".length), secret: seed }).toString();
+        const expected = QRCode.create(uri, { errorCorrectionLevel: "M" }).modules;
+        // Sample the center of every SVG module, including the white quiet zone.
+        const matches = await qr.evaluate((svg, { size, bits }) => {
+          const path = svg.querySelector("path"), point = svg.createSVGPoint();
+          if (svg.viewBox.baseVal.width !== size + 8 || svg.viewBox.baseVal.height !== size + 8) return false;
+          for (let y = -4; y < size + 4; y++) {
+            for (let x = -4; x < size + 4; x++) {
+              point.x = x + 4.5;
+              point.y = y + 4.5;
+              const black = y >= 0 && y < size && x >= 0 && x < size && Boolean(bits[y * size + x]);
+              if (path.isPointInFill(point) !== black) return false;
+            }
+          }
+          return true;
+        }, { size: expected.size, bits: Array.from(expected.data) });
+        expect(matches).toBe(true);
+        expect(await qr.evaluate(el => el.ownerDocument.documentElement.scrollWidth === el.ownerDocument.documentElement.clientWidth)).toBe(true);
         await page.getByLabel("認証アプリの6桁のコード").fill(new TOTP({ secret: seed }).generate());
         await page.getByRole("button", { name: "登録を確定" }).click();
         await expect(page.getByRole("heading", { name: "回復コードを保存" })).toBeVisible();
-        const codes = await page.locator("li code").allInnerTexts();
+        const codes = await page.locator(".mfa-recovery li code").allInnerTexts();
+        expect(await page.locator(".mfa-recovery").evaluate(el => el.ownerDocument.documentElement.scrollWidth === el.ownerDocument.documentElement.clientWidth)).toBe(true);
         expect(new Set(codes).size).toBe(10);
         expect((await ctx.request.get(origin + "/api/suites")).status()).toBe(200);
         return { ctx, codes, seed };

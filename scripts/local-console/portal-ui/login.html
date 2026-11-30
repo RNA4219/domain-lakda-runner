@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ログイン - Lakda</title>
+  <link rel="preload" href="/assets/fonts/noto-sans-jp-2c0a698f3f840c00421ab992d6415841bc551258e3bfe227b30145a886f6ef42.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+  <link rel="preload" href="/assets/fonts/noto-sans-jp-a4cb052e82a4e5b2bdbd73a24771971e46013e76adb24c433ada6d20782702be.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+  <link rel="stylesheet" href="/assets/fonts.css">
+  <link rel="stylesheet" href="/assets/article.css">
+</head>
+<body class="login-page">
+  <main class="login-main">
+    <section class="login-card">
+      <p class="login-brand"><span class="login-mark" aria-hidden="true"></span>Lakda</p>
+      <h1 class="login-title">ログイン</h1>
+      <p class="login-description">登録済みのアカウントでログインしてください。</p>
+      <form class="login-form" method="post" action="/auth/google">
+        <input type="hidden" name="csrf" value="{{csrf}}">
+        <button type="submit" class="login-submit">Googleでログイン</button>
+      </form>
+      <footer class="login-footer">
+        <a href="https://github.com/RNA4219/domain-lakda-runner/blob/main/examples/e2e-platform/README.md#操作画面の-google-sso-と認証アプリ" rel="noreferrer">ログインの設定手順</a>
+      </footer>
+    </section>
+  </main>
+</body>
+</html>
