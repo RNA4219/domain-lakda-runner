@@ -5,3 +5,6 @@ docs/release-gate/qeg-*/** -text
 docs/release-gate/history/release-p6-rc.yml.txt -text
 tools/airtest-poco-bridge/locks/** text eol=lf
 tools/airtest-poco-bridge/compatibility/** text eol=lf
+vendor/portal-auth-ui/*.css text eol=lf
+vendor/portal-auth-ui/fonts/*.woff2 binary
+vendor/portal-auth-ui/fonts/*.txt text eol=lf

@@ -8,6 +8,7 @@ import { checkReplayTools, exampleDir, initialize, loadDemo, readJson, readRegis
 import { readResultTemplate } from "./result-template.mjs";
 import { accessOptions, loadConsoleAccess } from "./local-console/access-settings.mjs";
 import { withLogout } from "./local-console/mfa-pages.mjs";
+import { servePortalAuthAsset } from "./local-console/portal-assets.mjs";
 
 const help = `Lakda ローカル E2E プラットフォーム
 
@@ -126,6 +127,7 @@ async function main(){
       try{
         if(req.headers.host!==new URL(origin).host)return json(403,{error:"接続元を確認できません"});
         const url=new URL(req.url,origin),path=url.pathname;
+        if (consoleAccess.authorize && await servePortalAuthAsset(req,res,path)) return;
         if (consoleAccess.authorize && !await consoleAccess.authorize(req,res,url)) return;
         const run=/^\/api\/runs\/([a-zA-Z0-9_-]+)\/([1-9]\d*)$/.exec(path);
         if(req.method==="POST"){
