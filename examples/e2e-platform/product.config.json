@@ -1,5 +1,6 @@
 {
   "productName": "自社製品の受入テスト",
+  "access": { "sso": false, "auth": false },
   "baseUrl": "http://127.0.0.1:18943/",
   "store": ".lakda/platform",
   "target": {

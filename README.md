@@ -28,6 +28,8 @@ npm run platform
 
 表示された URL を開き、「第1回を開始」を押します。「1件すべて合格」が出たら、「ケースの結果・操作ログ」から今回の記録を開けます。終了は Ctrl+C、次回の起動は `npm run platform` です。
 
+操作画面には Google SSO（`--sso`）と認証アプリの6桁コード（`--auth`）を個別に設定できます。どちらも既定はオフです。[認証の準備と4通りの起動方法](examples/e2e-platform/README.md#操作画面の-google-sso-と認証アプリ)
+
 画面上部の「システム構成図」から、テストを実行する前でも製品の構成を確認できます。「構成ファイルを開く」で構成図、CloudFormation、複数の `package.json` を読み込み、箱や線を選ぶと接続の理由と出典を読めます。
 
 自分の製品には `npm run platform -- --init ../my-product/platform.json` で設定のひな形を作れます。登録するファイル、起動方法、結果の保存先は[製品への導入手順](examples/e2e-platform/README.md)を参照してください。

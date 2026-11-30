@@ -87,6 +87,8 @@
     "@playwright/test": "1.61.1",
     "@types/node": "24.13.3",
     "eslint": "10.7.0",
+    "jose": "6.2.18",
+    "otpauth": "9.6.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.63.0"
   },

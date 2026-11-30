@@ -20,6 +20,39 @@ Ctrl+C で終了します。もう一度 `npm run platform` を実行すると�
 
 「操作の流れ」で工程を選ぶと、担当リポジトリと設計上の接続を確認できます。「操作・役割・工程を追加」では独自の役割も入力でき、編集した構成を JSON で保存できます。大きな図は100%で開きます。名前や役割で要素を探すか、「全体を表示」で位置関係を確認できます。[構成の記入例と通信観測の読み方](../../docs/spec/e2e-platform/SPEC-09-DOMAIN-COVERAGE.md)
 
+## 操作画面の Google SSO と認証アプリ
+
+ローカルコンソールを操作する1人の利用者に、Google SSO と Google Authenticator 互換のワンタイムコード（Auth）を個別に設定できます。設定はコンソールの画面、実行開始 API、過去の結果の閲覧に適用されます。テスト対象製品のログインは製品側で管理します。
+
+| 起動コマンド | コンソールを開く手順 |
+| --- | --- |
+| `npm run platform` | 両方とも既定でオフ。そのまま開く |
+| `npm run platform -- --sso` | 許可した Google アカウントでログイン |
+| `npm run platform -- --auth` | 認証アプリの6桁のコードを入力 |
+| `npm run platform -- --sso --auth` | Google でログインし、続いて6桁のコードを入力 |
+
+製品の設定ファイルに `"access": { "sso": true, "auth": true }` のように保存できます。起動引数が優先されます。たとえば `npm run platform -- --config ../my-product/platform.json --no-sso` で、その起動だけ SSO をオフにできます。Auth は `--no-auth` でオフにできます。変更は再起動時に反映されます。
+
+### 初回の準備
+
+1. いずれかを有効にすると、コンソールの URL は `https://localhost:18872/` になります。ブラウザーが信頼し、SAN に `localhost` がある証明書と対応する秘密鍵を PEM 形式で用意します。`LAKDA_CONSOLE_TLS_CERT` と `LAKDA_CONSOLE_TLS_KEY` に、それぞれのファイルの絶対パスを設定します。認証用 Cookie を扱うため、同じ PC の `localhost` では信頼するサービスを使ってください。
+2. 利用者専用のディレクトリを Git の管理範囲外に用意し、認証設定の JSON ファイルを置きます。`LAKDA_CONSOLE_CREDENTIALS` にその絶対パスを設定します。オンにする方式の項目だけが必要です。
+
+   | 方式 | JSON の項目 | 用意する値 |
+   | --- | --- | --- |
+   | SSO | `googleClientId`、`googleClientSecret` | Google Cloud で登録した「ウェブ アプリケーション」の OAuth クライアント ID とシークレット |
+   | SSO | `googleSubject` | 利用を許可する本人の、Google による確認済みの `sub` |
+   | Auth | `totpSecret` | このコンソール専用に生成した20バイトの乱数の Base32 表記（大文字32文字） |
+
+3. SSO では Google Cloud の承認済みリダイレクト URI に `https://localhost:18872/auth/google/callback` を登録します。`--port` でポートを変える場合は、登録した URI も合わせます。[Google の OpenID Connect 設定手順](https://developers.google.com/identity/openid-connect/openid-connect)
+4. Auth の鍵を新規作成するには、リポジトリのルートで下のコマンドを実行します。指定先に新規 JSON を作り、鍵はファイルだけに書き込みます。両方使う場合は、この JSON に Google の3項目も追加します。認証アプリの手動登録で同じ鍵を設定し、時刻ベース、SHA-1、6桁、30秒を選びます。
+
+   ```sh
+   node --input-type=module -e "import {Secret} from 'otpauth'; import {writeFileSync} from 'node:fs'; writeFileSync(process.env.LAKDA_CONSOLE_CREDENTIALS,JSON.stringify({totpSecret:new Secret({size:20}).base32}),{flag:'wx',mode:0o600})"
+   ```
+
+5. 選んだ起動コマンドを実行し、表示された URL を開きます。使用済みコードの時間枠は認証設定ファイルの隣の `<設定ファイル名>.totp-used` に記録するので、この場所は書き込み可能にしてください。使い終わったら画面の「ログアウト」を押します。セッションの期限は最長1時間で、Google ログインを使った場合は ID トークンの期限までです。
+
 ## 自分の製品で第1回を始める
 
 1. **設定を作る。** 以下は製品を Lakda と同じ親ディレクトリの `my-product` にチェックアウトした例です。Lakda のルートで実行してください。既存の設定は上書きしません。

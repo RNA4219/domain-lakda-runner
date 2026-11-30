@@ -2,8 +2,9 @@
 // 両方のローカル HTML へそのまま埋め込む。動画は選択中の実行と照合してから再生する。
 export function bindPlayback(player, input, choose, status, onTime) {
   let recording, objectUrl, generation = 0, offset = 0;
-  const localViewer = location.protocol === "file:" || (location.protocol === "http:" &&
-    location.hostname === "127.0.0.1" && document.documentElement.dataset.consoleOrigin === location.origin);
+  const consoleHost = (location.protocol === "http:" && location.hostname === "127.0.0.1") ||
+    (location.protocol === "https:" && location.hostname === "localhost");
+  const localViewer = location.protocol === "file:" || (consoleHost && document.documentElement.dataset.consoleOrigin === location.origin);
   function clear() {
     generation++;
     player.pause();
