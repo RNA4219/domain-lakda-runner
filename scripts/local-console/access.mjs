@@ -20,8 +20,8 @@ function required(value, name) {
 }
 
 export async function loadConsoleAccess(options, port, env = process.env) {
-  if (!options.sso && !options.auth) return { origin: "http://127.0.0.1:" + port };
-  const origin = "https://localhost:" + port;
+  if (!options.sso && !options.auth) return { origin: new URL("http://127.0.0.1:" + port).origin };
+  const origin = new URL("https://localhost:" + port).origin;
   const file = required(env.LAKDA_CONSOLE_CREDENTIALS, "LAKDA_CONSOLE_CREDENTIALS");
   let credentials;
   try { credentials = JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, "")); }
@@ -86,7 +86,7 @@ async function submittedCode(req) {
 
 export function createAccessGate({ origin, google, verifyCode, clock = Date.now }) {
   const sessions = new Map();
-  const cookieName = "__Host-lakda-" + new URL(origin).port;
+  const cookieName = "__Host-lakda-" + (new URL(origin).port || "443");
   let failures = 0, retryAt = 0;
   // true の場合にのみ既存のコンソールへ進む。
   return async function authorize(req, res, url) {

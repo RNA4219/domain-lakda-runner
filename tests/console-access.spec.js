@@ -59,18 +59,20 @@ async function registeredProduct(dir) {
 
 test("省略時は両方オフ。設定値の型、未知のキー、認証に必要な設定を検証する", async () => {
   expect(accessOptions()).toEqual({ sso: false, auth: false });
+  expect((await loadConsoleAccess(accessOptions(), 80)).origin).toBe("http://127.0.0.1");
   expect(accessOptions({ sso: true, auth: true }, { auth: false })).toEqual({ sso: true, auth: false });
   for (const invalid of [null, [], { sso: "false" }, { otp: false }]) expect(() => accessOptions(invalid)).toThrow();
   for (const options of [{ sso: true }, { auth: true }]) await expect(loadConsoleAccess(options, 18500, {})).rejects.toThrow(/CREDENTIALS/);
 });
 
-test("CLI の4通りで画面・API、Googleの本人確認、コード再利用、ログアウトを検証する", async ({ browser }, info) => {
+test("CLI の4通りで画面・API、Googleの本人確認、コード再利用、ログアウトを検証する", async ({ browser }) => {
   test.setTimeout(90_000);
-  const dir = info.outputPath("product");
-  await mkdir(dir, { recursive: true });
-  const config = await registeredProduct(dir);
+  const workspace = resolve(".lakda");
+  await mkdir(workspace, { recursive: true });
+  const dir = await mkdtemp(join(workspace, "console-access-test-"));
   const secrets = await mkdtemp(join(tmpdir(), "lakda-console-test-"));
   try {
+    const config = await registeredProduct(dir);
     const cert = join(secrets, "cert.pem"), key = join(secrets, "key.pem");
     const openssl = process.platform === "win32" ? join(process.env.ProgramFiles, "Git/usr/bin/openssl.exe") : "openssl";
     await exec(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
@@ -145,5 +147,8 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
         }
       });
     }
-  } finally { await rm(secrets, { recursive: true, force: true }); }
+  } finally {
+    await rm(secrets, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true });
+  }
 });
