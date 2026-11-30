@@ -1,10 +1,13 @@
 import { createServer } from "node:http";
+import { createServer as createSecureServer } from "node:https";
 import { access, open, readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL, URL } from "node:url";
 import { checkReplayTools, exampleDir, initialize, loadDemo, readJson, readRegistration, recordingTools, sha } from "./local-console/setup.mjs";
 import { readResultTemplate } from "./result-template.mjs";
+import { accessOptions, loadConsoleAccess } from "./local-console/access-settings.mjs";
+import { withLogout } from "./local-console/mfa-pages.mjs";
 
 const help = `Lakda ローカル E2E プラットフォーム
 
@@ -14,7 +17,9 @@ const help = `Lakda ローカル E2E プラットフォーム
 
 初回は npm ci と npm run platform:setup を実行してください。
 録画には PATH 上の ffmpeg と ffprobe を使用します。
-画面のポートは --port <番号> で変更できます（既定 18872）。停止は Ctrl+C。`;
+画面のポートは --port <番号> で変更できます（既定 18872）。停止は Ctrl+C。
+--sso / --no-sso で Google ログイン、--auth / --no-auth で認証アプリのコードを切り替えます。
+認証設定と HTTPS の準備は examples/e2e-platform/README.md を参照してください。`;
 function check(v,message){if(!v)throw Error(message);}
 async function listen(server,port,usage) {
   try {
@@ -60,10 +65,10 @@ async function architecturePage(cfg,base,showLakda) {
 }
 
 async function main(){
-  const {values}=parseArgs({options:{config:{type:"string"},port:{type:"string"},init:{type:"string"},help:{type:"boolean",short:"h"}}});
+  const {values}=parseArgs({allowNegative:true,options:{config:{type:"string"},port:{type:"string"},init:{type:"string"},help:{type:"boolean",short:"h"},sso:{type:"boolean"},auth:{type:"boolean"}}});
   if (values.help) { console.log(help); return; }
   if (values.init !== undefined) {
-    check(values.init && !values.config && !values.port, "--init には作成する設定ファイルだけを指定してください");
+    check(values.init && !values.config && !values.port && values.sso === undefined && values.auth === undefined, "--init には作成する設定ファイルだけを指定してください");
     const path = await initialize(values.init);
     console.log("ひな形を作成しました " + path + '\n製品のファイルを指定して起動してください。\nnpm run platform -- --config "' + path + '"');
     return;
@@ -80,7 +85,8 @@ async function main(){
   const address=new URL(cfg.baseUrl),port=Number(values.port ?? "18872");
   check(address.origin+"/"===cfg.baseUrl && address.protocol==="http:" && address.hostname==="127.0.0.1" && address.port &&
     Number.isInteger(port) && port>0 && port<65536 && port!==Number(address.port),"ローカルの製品 URL または画面ポートが不正です");
-  const origin="http://127.0.0.1:"+port;
+  const consoleAccess = await loadConsoleAccess(accessOptions(cfg.access, values), port);
+  const { origin } = consoleAccess;
   let seed, files;
   if (demo) {
     ({seed,files} = await loadDemo(cfg,base));
@@ -108,13 +114,19 @@ async function main(){
     const { surfaceExecutionPage, publicCatalog, publicJob } = await import("./local-console/surface-console.mjs");
     const surfaceOnly = cfg.suites.some(s => s.surfaceCatalog !== undefined);
     const mapPages=new Map();
-    const ui=createServer(async(req,res)=>{
-      const send=(code,type,data)=>res.writeHead(code,{"Content-Type":type,"Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
-        "Content-Security-Policy":"frame-ancestors 'none'; form-action 'self'; base-uri 'self'"}).end(data);
+    const handler=async(req,res)=>{
+      const send=(code,type,data)=>{
+        if (consoleAccess.authorize && type.startsWith("text/html") && typeof data === "string") {
+          data = withLogout(data, consoleAccess.hasFactors);
+        }
+        return res.writeHead(code,{"Content-Type":type,"Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
+          "Content-Security-Policy":"frame-ancestors 'none'; form-action 'self'; base-uri 'self'"}).end(data);
+      };
       const json=(code,data)=>send(code,"application/json; charset=utf-8",JSON.stringify(data));
       try{
         if(req.headers.host!==new URL(origin).host)return json(403,{error:"接続元を確認できません"});
         const url=new URL(req.url,origin),path=url.pathname;
+        if (consoleAccess.authorize && !await consoleAccess.authorize(req,res,url)) return;
         const run=/^\/api\/runs\/([a-zA-Z0-9_-]+)\/([1-9]\d*)$/.exec(path);
         if(req.method==="POST"){
           if(!run || req.headers.origin!==origin || req.headers["x-lakda-action"]!=="start")return json(403,{error:"この画面の開始操作を使ってください"});
@@ -167,7 +179,8 @@ async function main(){
         }
         return send(200,"text/html; charset=utf-8",html);
       }catch(e){if(e.code==="ENOENT")return json(404,{error:"記録がありません"});console.error(e.message);return json(500,{error:"ローカル記録を処理できませんでした"});}
-    });
+    };
+    const ui=consoleAccess.tls ? createSecureServer(consoleAccess.tls,handler) : createServer(handler);
     await listen(ui,port,"--port に別の画面ポートを指定してください。");
     console.error("ブラウザーで次の URL を開いてください。コンソールを終了するには Ctrl+C を押します。");
     console.log(origin+"/");

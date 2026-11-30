@@ -20,6 +20,51 @@ Ctrl+C で終了します。もう一度 `npm run platform` を実行すると�
 
 「操作の流れ」で工程を選ぶと、担当リポジトリと設計上の接続を確認できます。「操作・役割・工程を追加」では独自の役割も入力でき、編集した構成を JSON で保存できます。大きな図は100%で開きます。名前や役割で要素を探すか、「全体を表示」で位置関係を確認できます。[構成の記入例と通信観測の読み方](../../docs/spec/e2e-platform/SPEC-09-DOMAIN-COVERAGE.md)
 
+## 操作画面の Google SSO と認証アプリ
+
+ローカルコンソールの操作者ごとに、Google アカウントと認証アプリを登録できます。起動時に選んだ認証はコンソールの画面、実行開始 API、過去の結果の閲覧に適用されます。テスト対象製品のログインは製品側で管理します。
+
+| 起動コマンド | コンソールを開く手順 |
+| --- | --- |
+| `npm run platform` | 両方とも既定でオフ。そのまま開く |
+| `npm run platform -- --sso` | 許可した Google アカウントでログイン |
+| `npm run platform -- --auth` | 認証アプリの6桁のコードを入力 |
+| `npm run platform -- --sso --auth` | Google でログインし、続いて6桁のコードを入力 |
+
+製品の設定ファイルに `"access": { "sso": true, "auth": true }` のように保存できます。起動引数が優先されます。たとえば `npm run platform -- --config ../my-product/platform.json --no-sso` で、その起動だけ SSO をオフにできます。Auth は `--no-auth` でオフにできます。変更は再起動時に反映されます。
+
+### 初回の準備
+
+1. いずれかを有効にすると、コンソールの URL は `https://localhost:18872/` になります。ブラウザーが信頼し、SAN に `localhost` がある証明書と対応する秘密鍵を PEM 形式で用意します。`LAKDA_CONSOLE_TLS_CERT` と `LAKDA_CONSOLE_TLS_KEY` に、それぞれのファイルの絶対パスを設定します。認証用 Cookie を扱うため、同じ PC の `localhost` では信頼するサービスを使ってください。
+2. コンソールの実行ユーザーだけが読み書きできるディレクトリを Git の管理範囲外に用意し、認証設定の JSON ファイルを置きます。`LAKDA_CONSOLE_CREDENTIALS` にその絶対パスを設定します。次は Google SSO と認証アプリを併用する設定例です。
+
+   ```json
+   {
+     "googleClientId": "<Google のウェブアプリ用クライアント ID>",
+     "googleClientSecret": "<クライアントシークレット>",
+     "operators": [
+       { "id": "alice", "googleSubject": "<Alice の確認済み sub>" },
+       { "id": "bob", "googleSubject": "<Bob の確認済み sub>" }
+     ]
+   }
+   ```
+
+   `id` は英数字・ハイフン・アンダースコア64文字以内の、変更しない利用者 ID です。`googleSubject` は Google の署名済み ID トークンで確認した本人の `sub` を指定します。設定した利用者だけが操作できます。単独利用者用の従来の JSON（最上位の `googleSubject` または `totpSecret`）も利用者 ID `operator` として読み込みます。
+
+3. SSO では Google Cloud の承認済みリダイレクト URI に `https://localhost:18872/auth/google/callback` を登録します。`--port` でポートを変える場合は、登録した URI も合わせます。[Google の OpenID Connect 設定手順](https://developers.google.com/identity/openid-connect/openid-connect)
+4. `--sso --auth` で起動し、Google でログインします。初回は「登録を開始」を押し、自分の認証アプリで QR を読むか、表示された鍵を手入力します。6桁コードで登録を確定し、表示された10個の回復コードを認証アプリとは別の場所に保管します。以後は Google ログインの後に6桁コードを入力します。「認証アプリを使えない場合」から未使用の回復コードでもログインできます。
+5. Auth 単独でも、同じ設定ファイルと登録済みのアプリを使えます。利用者が複数いる場合は `id` とコードを入力します。最初から Google を使わない場合は、各利用者の `totpSecret` に専用の20バイトの乱数（Base32・大文字32文字）を用意し、同じ鍵を本人のアプリに登録します。方式は SHA-1、6桁、30秒です。下のコマンドは単独利用者用の JSON を新規作成します。
+
+   ```sh
+   node --input-type=module -e "import {Secret} from 'otpauth'; import {writeFileSync} from 'node:fs'; writeFileSync(process.env.LAKDA_CONSOLE_CREDENTIALS,JSON.stringify({totpSecret:new Secret({size:20}).base32}),{flag:'wx',mode:0o600})"
+   ```
+
+### 回復コード・セッションの管理
+
+ログイン後の「二要素認証の設定」から回復コードを再発行できます。本人確認から10分以内に、新しい認証コードか未使用の回復コードを入力してください。以前の回復コードと本人の他のログインは失効します。1回使ったコードは再利用できません。同じ利用者で認証に5回連続で失敗すると15分間待機します。セッションはログアウト、再起動、または最長1時間で終了し、Google の ID トークンの期限が先ならその時点で終了します。
+
+認証設定の隣に `<設定ファイル名>.mfa.sqlite` と `<設定ファイル名>.mfa.key` が作られます。DB には暗号化した TOTP 鍵、回復コードのハッシュ、失敗回数、使用済み時間枠を利用者別に保存します。以前の単独設定で消費したコードの時間枠も初回に引き継ぎます。暗号鍵と DB は同じ登録の一組として保護してください。コード使用前のバックアップに戻すと使用記録も巻き戻ります。通常の再起動や認証方式の切り替えでは両方のファイルを保持します。
+
 ## 自分の製品で第1回を始める
 
 1. **設定を作る。** 以下は製品を Lakda と同じ親ディレクトリの `my-product` にチェックアウトした例です。Lakda のルートで実行してください。既存の設定は上書きしません。

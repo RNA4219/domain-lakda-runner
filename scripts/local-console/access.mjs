@@ -1,0 +1,137 @@
+import { randomBytes } from "node:crypto";
+import { Buffer } from "node:buffer";
+import { URL, URLSearchParams } from "node:url";
+import { Secret } from "otpauth";
+import { authPage, loginPath, settingsPath, proofPath, recoveryPath, startPath, confirmPath, renewPath,
+  googleLink, logoutForm, retryLink, proofPage, settingsPage, enrollPage, recoveryCodesPage } from "./mfa-pages.mjs";
+
+async function readForm(req) {
+  if (req.headers["content-type"]?.split(";")[0] !== "application/x-www-form-urlencoded") return null;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 512) return null;
+    chunks.push(chunk);
+  }
+  const form = new URLSearchParams(Buffer.concat(chunks).toString());
+  for (const key of form.keys()) if (form.getAll(key).length !== 1) return null;
+  return form;
+}
+
+export function createAccessGate({ origin, google, operators, factors, clock = Date.now }) {
+  const sessions = new Map(), ids = new Set(operators.map(user => user.id));
+  const subjects = new Map(operators.map(user => [user.googleSubject, user.id]));
+  const cookieName = "__Host-lakda-" + (new URL(origin).port || "443");
+  const random = () => randomBytes(32).toString("base64url");
+  return async function authorize(req, res, url) {
+    const now = clock();
+    for (const [key, entry] of sessions) if (entry.expires <= now) sessions.delete(key);
+    const cookie = (req.headers.cookie ?? "").split(";").map(part => part.trim()).find(part => part.startsWith(cookieName + "="));
+    const id = cookie?.slice(cookieName.length + 1);
+    const session = sessions.get(id);
+    function current() {
+      return session && sessions.get(id) === session && clock() < session.expires &&
+        (!factors || !session.user || factors.status(session.user)?.version === session.version);
+    }
+    const active = current() ? session : undefined;
+    const ready = active?.stage === "ready", path = url.pathname;
+    const settings = path === settingsPath || path.startsWith(settingsPath + "/");
+    if (ready && !settings && !path.startsWith("/auth/")) return true;
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", path.includes("callback") ? "no-referrer" : "same-origin");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    const page = (status, body) => res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(authPage(body));
+    const redirect = location => res.writeHead(303, { Location: location }).end();
+    const setCookie = (value, seconds) => res.setHeader("Set-Cookie", cookieName + "=" + value + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=" + seconds);
+    function issue(stage, data, expires) {
+      sessions.delete(id);
+      if (sessions.size >= 512) { page(503, "時間をおいて再試行してください。"); return false; }
+      const newId = random();
+      sessions.set(newId, { ...data, stage, expires, csrf: random() });
+      setCookie(newId, Math.ceil((expires - clock()) / 1000));
+      return true;
+    }
+    const next = active?.stage === "enroll" ? settingsPath : active?.stage === "totp" ? proofPath : loginPath;
+    const recent = active && now - active.issued < 600_000;
+    const needsId = !google && ids.size > 1;
+
+    if (req.method === "POST" && (settings || path.startsWith("/auth/")) && req.headers.origin !== origin) {
+      page(403, "コンソールの画面から操作してください。");
+    } else if (req.method === "GET" && path === loginPath) {
+      if (ready) page(200, '<a href="/">コンソールを開く</a>' + logoutForm);
+      else if (next !== loginPath) redirect(next);
+      else page(200, google ? googleLink : proofPage(false, needsId));
+    } else if (google && req.method === "GET" && path === "/auth/google") {
+      const { attempt, location } = google.begin();
+      if (issue("google", { attempt }, now + 300_000)) redirect(location);
+    } else if (google && req.method === "GET" && path === "/auth/google/callback") {
+      if (active?.stage !== "google") { page(401, "ログインをやり直してください。" + retryLink); return false; }
+      sessions.delete(id);
+      let identity;
+      try { identity = await google.complete(active.attempt, url.searchParams); }
+      catch { page(401, "Google ログインを確認できませんでした。" + retryLink); return false; }
+      const user = subjects.get(identity.subject);
+      if (!user) { page(401, "このアカウントでは利用できません。" + retryLink); return false; }
+      const until = Math.min(identity.expires, now + 3600_000);
+      const factor = factors?.status(user);
+      const stage = !factors ? "ready" : factor.enrolled ? "totp" : "enroll";
+      if (issue(stage, { user, version: factor?.version, issued: identity.issued, until }, stage === "ready" ? until : Math.min(until, now + 300_000))) {
+        redirect(stage === "ready" ? "/" : stage === "totp" ? proofPath : settingsPath);
+      }
+    } else if (factors && settings) {
+      if (!active || (!ready && active.stage !== "enroll")) { redirect(next); return false; }
+      if (req.method === "GET" && path === settingsPath) { page(200, settingsPage(active, recent)); return false; }
+      if (req.method !== "POST" || ![startPath, confirmPath, renewPath].includes(path)) { page(404, retryLink); return false; }
+      const form = await readForm(req);
+      if (!current() || clock() - active.issued >= 600_000 || form?.get("csrf") !== active.csrf) {
+        page(403, "もう一度ログインしてください。" + logoutForm); return false;
+      }
+      if (path === startPath && active.stage === "enroll") {
+        const seed = new Secret({ size: 20 }).base32;
+        active.seed = seed;
+        page(200, await enrollPage(active.user, seed, active.csrf)); return false;
+      }
+      const confirm = path === confirmPath && active.stage === "enroll" && active.seed;
+      if (!confirm && !(path === renewPath && ready)) { page(403, retryLink); return false; }
+      const code = form.get("code") ?? "";
+      const proof = factors.prove({ id: active.user, version: active.version, action: confirm ? "confirm" : "renew",
+        seed: active.seed, code, recovery: !confirm && code.length === 39, now: clock() });
+      if (proof.status !== 200) { rejected(proof, settingsPath); return false; }
+      if (issue("ready", { user: active.user, version: proof.version, issued: active.issued, until: active.until }, active.until)) {
+        page(200, recoveryCodesPage(proof.codes));
+      }
+    } else if (factors && req.method === "GET" && [proofPath, recoveryPath].includes(path)) {
+      if (ready) redirect("/");
+      else if (google && active?.stage !== "totp") redirect(next);
+      else page(200, proofPage(path === recoveryPath, needsId));
+    } else if (factors && req.method === "POST" && ["/auth/totp", proofPath, recoveryPath].includes(path)) {
+      const form = await readForm(req);
+      if (google && (active?.stage !== "totp" || !current())) { page(401, googleLink); return false; }
+      const user = google ? active.user : needsId ? form?.get("operator") : operators[0].id;
+      const status = ids.has(user) && factors.status(user);
+      if (!status?.enrolled || !form) { page(401, "入力を確認してください。" + retryLink); return false; }
+      const proof = factors.prove({ id: user, version: google ? active.version : status.version,
+        code: form.get("code") ?? "", recovery: path === recoveryPath, now: clock() });
+      if (proof.status !== 200) { rejected(proof, path === recoveryPath ? recoveryPath : proofPath); return false; }
+      const until = google ? active.until : clock() + 3600_000;
+      if (issue("ready", { user, version: proof.version, issued: google ? active.issued : clock(), until }, until)) redirect("/");
+    } else if (req.method === "POST" && path === "/auth/logout") {
+      sessions.delete(id); setCookie("", 0); redirect(loginPath);
+    } else if (settings || path.startsWith("/auth/")) {
+      page(404, "この方法は利用できません。" + retryLink);
+    } else if (path.startsWith("/api/") || req.method !== "GET") {
+      const partial = next !== loginPath;
+      res.writeHead(partial ? 403 : 401, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify(
+        partial ? { error: "二要素認証が必要です。", details: { mfa: active.stage === "enroll" ? "enrollment_required" : "verification_required", next } } :
+          { error: "ログインしてください。" }));
+    } else redirect(next);
+    return false;
+
+    function rejected(proof, back) {
+      if (proof.retry) res.setHeader("Retry-After", proof.retry);
+      page(proof.status, (proof.retry ? "しばらく待ってから再試行してください。" : "入力を確認してください。") + '<p><a href="' + back + '">戻る</a></p>');
+    }
+  };
+}
