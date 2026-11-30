@@ -71,6 +71,11 @@ const googleLink = '<a href="/auth/google">Google でログイン</a>';
 const retryLink = '<p><a href="/auth/login">ログインに戻る</a></p>';
 const logoutForm = '<form method="post" action="/auth/logout"><button>ログアウト</button></form>';
 
+export function withLogout(document) {
+  // 一部のコンソール画面では HTML で省略可能な body の終了タグを省いている。
+  return document.replace(/(?:<\/body>\s*)?(?:<\/html>\s*)?$/i, ending => logoutForm + ending);
+}
+
 async function submittedCode(req) {
   if (req.headers["content-type"]?.split(";")[0] !== "application/x-www-form-urlencoded") return "";
   const chunks = [];

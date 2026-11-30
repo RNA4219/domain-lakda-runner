@@ -51,6 +51,8 @@ async function registeredProduct(dir) {
   await save(join(dir, "observation.json"), { ...overview, files: { "index.html": { servedSha256: sha, diskSha256: sha } } });
   await save(join(dir, "binding.json"), { target: { projectId: overview.productId, revision,
     environmentId: overview.environment, buildId: "sha256:" + hash("index.html " + sha + "\n") } });
+  await save(join(dir, "catalog.json"), { schema: "lakda/surface-catalog/v1", product: overview.productId, version: revision,
+    environment: overview.environment, revision: "r1", screens: [], apis: [], relations: [], publication: { screens: [], apis: [] } });
   const config = join(dir, "config.json");
   await save(config, { baseUrl, store: "history", sources: "sources.json", ffmpeg: "unused", ffprobe: "unused",
     target: { directory, binding: "binding.json", observation: "observation.json" }, suites: [{ id: "shipping", checkout, scenarios }] });
@@ -81,6 +83,11 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
     for (const [sso, auth] of [[false, false], [true, false], [false, true], [true, true]]) {
       await test.step("sso=" + sso + ", auth=" + auth, async () => {
         const port = await freePort();
+        if (sso && auth) {
+          const product = await read(config);
+          product.suites[0].surfaceCatalog = "catalog.json";
+          await save(config, product);
+        }
         const origin = (sso || auth ? "https://localhost:" : "http://127.0.0.1:") + port;
         const credentials = join(secrets, "operator-" + sso + "-" + auth + ".json");
         await save(credentials, { googleClientId: "fixture-client", googleClientSecret: "fixture-client-secret", googleSubject: "operator", totpSecret: secret.base32 });
@@ -134,6 +141,12 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
           expect((await api.get(origin + "/api/suites")).status()).toBe(200);
           await page.goto(origin + "/run");
           if (sso || auth) {
+            await expect(page.getByRole("button", { name: "ログアウト" })).toBeVisible();
+            if (sso && auth) {
+              await expect(page.getByRole("heading", { name: "画面・API のテスト実行" })).toBeVisible();
+              await page.getByRole("link", { name: "画面・API の到達状況", exact: true }).click();
+              await expect(page.getByRole("button", { name: "ログアウト" })).toBeVisible();
+            }
             const cookie = (await context.cookies(origin))[0];
             expect(cookie).toMatchObject({ secure: true, httpOnly: true, sameSite: "Lax", domain: "localhost" });
             expect((await api.post(origin + "/auth/logout", { headers: { Origin: "https://example.invalid" } })).status()).toBe(403);
