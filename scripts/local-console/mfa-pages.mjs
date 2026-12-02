@@ -21,7 +21,13 @@ function render(name, fields) {
 const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const escape = value => value.replace(/[&<>"']/g, char => entities[char]);
 
-export function googleLoginPage(csrf) {
+export function googleLoginPage(csrf, register = false) {
+  if (register) {
+    const email = '<label>メールアドレス<input type="email" name="email" autocomplete="email" required></label>';
+    return authPage('<h1>新規登録</h1><p>利用する Google アカウントのメールアドレスを入力してください。</p>' +
+      form("/auth/register", email, "Googleで新規登録", csrf) +
+      '<p><a href="/auth/login">登録済みの方はログイン</a></p>');
+  }
   return render("login", { csrf: escape(csrf) });
 }
 export function authPage(body, status) {

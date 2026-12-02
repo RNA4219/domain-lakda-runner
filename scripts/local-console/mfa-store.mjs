@@ -67,7 +67,18 @@ export function openFactors(file, operators) {
         sql("INSERT INTO metadata VALUES(?)").run(digest(key));
       }
       for (const { id, googleSubject, totpSecret } of operators) {
-        const saved = sql("SELECT subject, seed FROM factors WHERE id=?").get(id);
+        let saved = sql("SELECT subject, seed FROM factors WHERE id=?").get(id);
+        if (googleSubject) {
+          const linked = sql("SELECT id, seed FROM factors WHERE subject=?").get(googleSubject);
+          if (linked && linked.id !== id) {
+            if (saved || !linked.id.startsWith("google.")) throw Error("登録済みの利用者と Google アカウントが一致しません。");
+            // 個別許可に切り替えても同じ認証アプリと回復コードを使う。暗号鍵の AAD は利用者 ID。
+            const seed = linked.seed ? seal(key, id, unseal(key, linked.id, linked.seed)) : null;
+            sql("UPDATE factors SET id=?, seed=?, version=version+1 WHERE id=?").run(id, seed, linked.id);
+            sql("UPDATE recovery SET id=? WHERE id=?").run(id, linked.id);
+            saved = { subject: googleSubject, seed };
+          }
+        }
         if (saved?.subject && googleSubject && saved.subject !== googleSubject) throw Error("登録済みの利用者と Google アカウントが一致しません。");
         if (!saved) sql("INSERT INTO factors(id,subject) VALUES(?,?)").run(id, googleSubject ?? null);
         else if (!saved.subject && googleSubject) sql("UPDATE factors SET subject=? WHERE id=?").run(googleSubject, id);
@@ -92,6 +103,14 @@ export function openFactors(file, operators) {
   }
 
   return {
+    resolveGoogleUser(subject, newId) {
+      return transaction(() => {
+        const saved = sql("SELECT id FROM factors WHERE subject=?").get(subject);
+        if (saved) return saved.id;
+        sql("INSERT INTO factors(id,subject) VALUES(?,?)").run(newId, subject);
+        return newId;
+      });
+    },
     status(id) {
       return sql("SELECT version, seed IS NOT NULL AS enrolled FROM factors WHERE id=?").get(id);
     },

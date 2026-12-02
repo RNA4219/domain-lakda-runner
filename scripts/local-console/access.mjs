@@ -1,17 +1,18 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { URL, URLSearchParams } from "node:url";
 import { Secret } from "otpauth";
+import { normalizeEmail } from "./google-login.mjs";
 import { authPage, loginPath, settingsPath, proofPath, recoveryPath, startPath, confirmPath, renewPath,
   googleLoginPage, logoutForm, retryLink, proofPage, settingsPage, enrollPage, recoveryCodesPage } from "./mfa-pages.mjs";
 
-async function readForm(req) {
+async function readForm(req, limit = 512) {
   if (req.headers["content-type"]?.split(";")[0] !== "application/x-www-form-urlencoded") return null;
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 512) return null;
+    if (size > limit) return null;
     chunks.push(chunk);
   }
   const form = new URLSearchParams(Buffer.concat(chunks).toString());
@@ -19,9 +20,10 @@ async function readForm(req) {
   return form;
 }
 
-export function createAccessGate({ origin, google, operators, factors, clock = Date.now }) {
+export function createAccessGate({ origin, google, operators, factors, allowDomainUsers = false, clock = Date.now }) {
   const sessions = new Map(), ids = new Set(operators.map(user => user.id));
   const subjects = new Map(operators.map(user => [user.googleSubject, user.id]));
+  const domainOnly = allowDomainUsers && operators.length === 0;
   const cookieName = "__Host-lakda-" + (new URL(origin).port || "443");
   const random = () => randomBytes(32).toString("base64url");
   return async function authorize(req, res, url) {
@@ -42,7 +44,8 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", path.includes("callback") ? "no-referrer" : "same-origin");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    const googleForm = google && [loginPath, "/auth/google"].includes(path);
+    const register = google && path === "/auth/register";
+    const googleForm = google && [loginPath, "/auth/register", "/auth/google"].includes(path);
     const formOrigins = googleForm ? "'self' https://accounts.google.com" : "'self'";
     res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'self'; font-src 'self'; form-action " + formOrigins + "; frame-ancestors 'none'; base-uri 'none'");
     const html = (status, document) => res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(document);
@@ -63,24 +66,31 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
 
     if (req.method === "POST" && (settings || path.startsWith("/auth/")) && req.headers.origin !== origin) {
       page(403, "コンソールの画面から操作してください。");
-    } else if (req.method === "GET" && path === loginPath) {
+    } else if (req.method === "GET" && (path === loginPath || register)) {
       if (ready) page(200, '<a href="/">コンソールを開く</a>' + logoutForm);
       else if (next !== loginPath) redirect(next);
       else if (google) {
         // Unauthenticated page views must not consume slots in the bounded session store.
         const csrf = active?.csrf ?? loginNonce ?? random();
         if (!active) setCookie("login." + csrf, 300);
-        html(200, googleLoginPage(csrf));
+        html(200, googleLoginPage(csrf, !!register));
       } else page(200, proofPage(false, needsId));
-    } else if (google && ["GET", "POST"].includes(req.method) && path === "/auth/google") {
+    } else if (google && ((path === "/auth/google" && ["GET", "POST"].includes(req.method)) || (register && req.method === "POST"))) {
+      let email;
       if (req.method === "POST") {
-        const form = await readForm(req);
+        const form = await readForm(req, register ? 2048 : 512);
         const csrf = active?.stage === "google" && current() ? active.csrf : loginNonce;
         if (!csrf || form?.get("csrf") !== csrf) {
           page(403, "ログイン画面を開き直してください。" + retryLink); return false;
         }
+        if (register) {
+          email = normalizeEmail(form.get("email"));
+          if (!email) {
+            page(400, 'メールアドレスを確認してください。<p><a href="/auth/register">新規登録に戻る</a></p>'); return false;
+          }
+        }
       }
-      const { attempt, location } = google.begin();
+      const { attempt, location } = google.begin(email);
       if (issue("google", { attempt }, now + 300_000)) redirect(location);
     } else if (google && req.method === "GET" && path === "/auth/google/callback") {
       if (active?.stage !== "google") { page(401, "ログインをやり直してください。" + retryLink); return false; }
@@ -88,10 +98,15 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
       let identity;
       try { identity = await google.complete(active.attempt, url.searchParams); }
       catch { page(401, "Google ログインを確認できませんでした。" + retryLink); return false; }
-      const user = subjects.get(identity.subject);
-      if (!user) { page(401, "このアカウントでは利用できません。" + retryLink); return false; }
+      let user = subjects.get(identity.subject);
+      if (!user && domainOnly) {
+        // 静的な利用者 ID には使えない区切りを使い、Google の sub ごとに固定する。
+        const domainId = "google." + createHash("sha256").update(identity.subject).digest("base64url");
+        user = factors ? factors.resolveGoogleUser(identity.subject, domainId) : domainId;
+      }
+      const factor = user && factors?.status(user);
+      if (!user || (factors && !factor)) { page(401, "このアカウントでは利用できません。" + retryLink); return false; }
       const until = Math.min(identity.expires, now + 3600_000);
-      const factor = factors?.status(user);
       const stage = !factors ? "ready" : factor.enrolled ? "totp" : "enroll";
       if (issue(stage, { user, version: factor?.version, issued: identity.issued, until }, stage === "ready" ? until : Math.min(until, now + 300_000))) {
         redirect(stage === "ready" ? "/" : stage === "totp" ? proofPath : settingsPath);
@@ -126,7 +141,7 @@ export function createAccessGate({ origin, google, operators, factors, clock = D
       const form = await readForm(req);
       if (google && (active?.stage !== "totp" || !current())) { page(401, "Google でログインしてください。" + retryLink); return false; }
       const user = google ? active.user : needsId ? form?.get("operator") : operators[0].id;
-      const status = ids.has(user) && factors.status(user);
+      const status = (google || ids.has(user)) && factors.status(user);
       if (!status?.enrolled || !form) { page(401, "入力を確認してください。" + retryLink); return false; }
       const proof = factors.prove({ id: user, version: google ? active.version : status.version,
         code: form.get("code") ?? "", recovery: path === recoveryPath, now: clock() });

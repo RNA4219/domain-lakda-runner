@@ -51,3 +51,38 @@ test("以前の単独設定で消費済みのコードを移行する", async ()
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("ドメイン許可から個別許可に切り替えても本人の認証アプリと回復コードの使用履歴を引き継ぐ", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lakda-factor-domain-"));
+  const file = join(dir, "users.json"), now = 1_800_000_000_000;
+  let domain, individual;
+  try {
+    domain = openFactors(file, []);
+    function enroll(subject, seed) {
+      const id = domain.resolveGoogleUser(subject, "google." + subject);
+      const otp = new TOTP({ secret: seed });
+      const { codes } = domain.prove({ id, version: 0, action: "confirm", seed, code: otp.generate({ timestamp: now }), now });
+      return { id, otp, codes };
+    }
+    const alice = enroll("subject-a", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP");
+    const bob = enroll("subject-b", "KRUGS4ZANFZSA5DFKRUGS4ZANFZSA5DF");
+    expect(domain.prove({ id: alice.id, version: 1, code: alice.codes[0], recovery: true, now }).status).toBe(200);
+
+    individual = openFactors(file, [{ id: "alice", googleSubject: "subject-a" }]);
+    const { version } = individual.status("alice");
+    const proof = { id: "alice", version, now };
+    expect(domain.resolveGoogleUser("subject-a", alice.id)).toBe("alice");
+    expect(domain.status(alice.id)).toBeUndefined();
+    expect(individual.prove({ ...proof, code: alice.otp.generate({ timestamp: now }) }).status).toBe(401);
+    expect(individual.prove({ ...proof, code: alice.codes[0], recovery: true }).status).toBe(401);
+    expect(individual.prove({ ...proof, code: bob.codes[0], recovery: true }).status).toBe(401);
+    expect(individual.prove({ ...proof, code: alice.codes[1], recovery: true }).status).toBe(200);
+    const later = now + 60_000;
+    expect(individual.prove({ ...proof, code: alice.otp.generate({ timestamp: later }), now: later }).status).toBe(200);
+    expect(domain.prove({ id: bob.id, version: 1, code: bob.codes[0], recovery: true, now }).status).toBe(200);
+  } finally {
+    individual?.close();
+    domain?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

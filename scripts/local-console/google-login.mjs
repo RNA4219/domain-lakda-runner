@@ -6,9 +6,38 @@ const issuer = "https://accounts.google.com";
 const keys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 const random = () => randomBytes(32).toString("base64url");
 
-export function googleLogin({ clientId, clientSecret, callback }, { request = globalThis.fetch, jwks = keys } = {}) {
+function normalizeDomain(value) {
+  if (typeof value !== "string" || value.length > 253) return;
+  const labels = value.split(".");
+  if (labels.length < 2 || /^[0-9]+$/.test(labels.at(-1)) ||
+      !labels.every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label))) return;
+  return value.toLowerCase();
+}
+
+export function normalizeEmail(value) {
+  if (typeof value !== "string") return;
+  const parts = value.split("@");
+  if (parts.length !== 2 || !parts[0] || /[\p{C}\p{Z}]/u.test(parts[0])) return;
+  const domain = normalizeDomain(parts[1]);
+  if (domain) return parts[0] + "@" + domain;
+}
+
+function allowedDomains(values) {
+  if (values === undefined) return;
+  if (!Array.isArray(values) || !values.length) throw Error("googleAllowedEmailDomains に許可するドメインを配列で指定してください。");
+  const domains = new Set();
+  for (const value of values) {
+    const domain = normalizeDomain(value);
+    if (!domain) throw Error("googleAllowedEmailDomains のドメインの形式を確認してください。");
+    domains.add(domain);
+  }
+  return domains;
+}
+
+export function googleLogin({ clientId, clientSecret, callback, allowedEmailDomains }, { request = globalThis.fetch, jwks = keys } = {}) {
+  const domains = allowedDomains(allowedEmailDomains);
   return {
-    begin() {
+    begin(registrationEmail) {
       const attempt = { state: random(), nonce: random(), verifier: random(), started: Math.floor(Date.now() / 1000) };
       const url = new URL("/o/oauth2/v2/auth", issuer);
       url.search = new URLSearchParams({
@@ -16,6 +45,12 @@ export function googleLogin({ clientId, clientSecret, callback }, { request = gl
         prompt: "select_account", state: attempt.state, nonce: attempt.nonce,
         code_challenge_method: "S256", code_challenge: createHash("sha256").update(attempt.verifier).digest("base64url"),
       }).toString();
+      if (registrationEmail !== undefined) {
+        const email = normalizeEmail(registrationEmail);
+        if (!email) throw Error("registration email");
+        url.searchParams.set("login_hint", email);
+        attempt.registrationEmail = email;
+      }
       return { attempt, location: url.href };
     },
     async complete(attempt, params) {
@@ -41,6 +76,16 @@ export function googleLogin({ clientId, clientSecret, callback }, { request = gl
           payload.auth_time > payload.iat + 30)) throw Error("auth_time");
       if (payload.at_hash !== undefined && (typeof access !== "string" || !access ||
           createHash("sha256").update(access).digest().subarray(0, 16).toString("base64url") !== payload.at_hash)) throw Error("at_hash");
+      if (domains || attempt.registrationEmail !== undefined) {
+        const email = normalizeEmail(payload.email);
+        if (payload.email_verified !== true || !email ||
+            (attempt.registrationEmail !== undefined && email !== attempt.registrationEmail)) throw Error("identity");
+        if (domains) {
+          const domain = email.split("@")[1];
+          const hosted = Object.hasOwn(payload, "hd") ? normalizeDomain(payload.hd) === domain : domain === "gmail.com";
+          if (!domains.has(domain) || !hosted) throw Error("identity");
+        }
+      }
       return { subject: payload.sub, expires: payload.exp * 1000, issued: payload.iat * 1000 };
     },
   };
