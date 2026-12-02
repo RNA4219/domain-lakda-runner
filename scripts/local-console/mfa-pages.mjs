@@ -77,6 +77,10 @@ export function settingsPage(session, recent) {
       '<p>登録キーを保存し忘れた場合は、登録をやり直してください。</p>';
     body += form(startPath, "", session.seed ? "新しい QR コードでやり直す" : "登録を開始", session.csrf);
   } else {
+    const currentProof = session.usedRecovery ? "" :
+      '<label>現在の認証コードまたは未使用の回復コード<input name="code" autocomplete="one-time-code" maxlength="39" required></label>';
+    body += '<h2>認証アプリを変更</h2><p>新しい端末の6桁を確認すると、以前の端末、回復コード、他のログインは無効になります。</p>' +
+      form(startPath, currentProof, "認証アプリを変更", session.csrf) + '<h2>回復コード</h2>';
     body += '<p>新しい認証コード、または未使用の回復コードを入力してください。再発行すると、他のログインと以前の回復コードが無効になります。</p>' +
       form(renewPath, '<label>認証コードまたは回復コード<input name="code" type="text" inputmode="text" autocomplete="one-time-code" maxlength="39" required></label>',
         "回復コードを再発行", session.csrf);
@@ -104,20 +108,24 @@ function qrSvg(uri) {
     '<rect width="' + side + '" height="' + side + '" fill="#fff"/><path d="' + path + '" fill="#000"/></svg>';
 }
 
-export function enrollPage(id, seed, csrf) {
+export function enrollPage(id, seed, csrf, replacing) {
   const uri = new TOTP({ issuer: "Lakda", label: id, secret: seed, algorithm: "SHA1", digits: 6, period: 30 }).toString();
-  return render("enroll", { qr: qrSvg(uri), account: escape("Lakda " + id), seed: escape(seed), form: form(confirmPath, otpField(), "登録を確定", csrf) });
+  return render("enroll", { title: replacing ? "認証アプリを変更" : "認証アプリを登録",
+    instructions: replacing ? "新しい端末の認証アプリで次のQRコードを読み取ってください。変更を確定するまでは以前の端末を使えます。" :
+      "Google Authenticatorなどで「QRコードをスキャン」を選び、次のQRコードを読み取ってください。",
+    qr: qrSvg(uri), account: escape("Lakda " + id), seed: escape(seed), form: form(confirmPath, otpField(), replacing ? "変更を確定" : "登録を確定", csrf) });
 }
 
-export function enrollmentRetryPage(csrf, retry) {
+export function enrollmentRetryPage(csrf, retry, replacing) {
   const message = retry ? "時間をおいて、認証アプリに表示される新しい6桁のコードを入力してください。" :
     "コードを確認できませんでした。認証アプリに現在表示されている6桁のコードを入力し直してください。";
-  return '<h1>認証アプリを登録</h1><p role="alert" id="code-error">' + message + '</p>' +
-    form(confirmPath, otpField(true), "登録を確定", csrf) + '<p><a href="/web/security">設定へ戻る</a></p>';
+  return '<h1>' + (replacing ? "認証アプリを変更" : "認証アプリを登録") + '</h1><p role="alert" id="code-error">' + message + '</p>' +
+    form(confirmPath, otpField(true), replacing ? "変更を確定" : "登録を確定", csrf) + '<p><a href="/web/security">設定へ戻る</a></p>';
 }
 
-export function recoveryCodesPage(codes) {
+export function recoveryCodesPage(codes, destination = "/") {
   return render("recovery-codes", {
+    destination: escape(destination),
     list: codes.map(code => '<li><code>' + escape(code) + '</code></li>').join(""),
     downloadUrl: "data:text/plain;charset=utf-8," + encodeURIComponent(codes.join("\n") + "\n"),
   });

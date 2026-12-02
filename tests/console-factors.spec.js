@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Secret, TOTP } from "otpauth";
 import { openFactors } from "../scripts/local-console/mfa-store.mjs";
 
@@ -46,6 +47,37 @@ test("以前の単独設定で消費済みのコードを移行する", async ()
     await writeFile(join(file + ".totp-used", String(Math.floor(now / 30_000))), "");
     factors = openFactors(file, [{ id: "operator", totpSecret: seed }]);
     expect(factors.prove({ id: "operator", version: 1, code: new TOTP({ secret: seed }).generate({ timestamp: now }), now }).status).toBe(401);
+  } finally {
+    factors?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("既存の初期鍵から機種変更し、確定と再起動をまたいで新しい端末だけを使う", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lakda-factor-replace-"));
+  const file = join(dir, "operator.json"), now = 1_800_000_000_000;
+  const oldSeed = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", seed = "KRUGS4ZANFZSA5DFKRUGS4ZANFZSA5DF";
+  const operators = [{ id: "operator", totpSecret: oldSeed }];
+  const oldApp = new TOTP({ secret: oldSeed }), newApp = new TOTP({ secret: seed });
+  let factors;
+  try {
+    openFactors(file, operators).close();
+    const legacy = new DatabaseSync(file + ".mfa.sqlite");
+    try { legacy.exec("ALTER TABLE factors DROP COLUMN bootstrap_hash"); } finally { legacy.close(); }
+    factors = openFactors(file, operators);
+    const proof = { id: "operator", version: factors.status("operator").version, now };
+    expect(factors.prove({ ...proof, action: "replace", seed, code: "invalid" }).status).toBe(401);
+    expect(factors.prove({ ...proof, code: oldApp.generate({ timestamp: now }) }).status).toBe(200);
+    const replaced = factors.prove({ ...proof, action: "replace", seed, code: newApp.generate({ timestamp: now }) });
+    expect(replaced.codes).toHaveLength(10);
+    expect(factors.prove({ ...proof, action: "replace", seed, code: newApp.generate({ timestamp: now }) }).status).toBe(401);
+    factors.close();
+    factors = undefined;
+    expect(() => openFactors(file, [{ id: "operator", totpSecret: "A".repeat(32) }])).toThrow(/設定の鍵/);
+    factors = openFactors(file, operators);
+    const later = { ...proof, version: replaced.version, now: now + 60_000 };
+    expect(factors.prove({ ...later, code: oldApp.generate({ timestamp: later.now }) }).status).toBe(401);
+    expect(factors.prove({ ...later, code: newApp.generate({ timestamp: later.now }) }).status).toBe(200);
   } finally {
     factors?.close();
     await rm(dir, { recursive: true, force: true });
