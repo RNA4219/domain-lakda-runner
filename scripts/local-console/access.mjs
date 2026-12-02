@@ -20,6 +20,21 @@ async function readForm(req, limit = 512) {
   return form;
 }
 
+// Only console documents can be resumed. In particular, authentication routes and API actions are never destinations.
+function consoleDestination(value, origin, hasFactors) {
+  if (!value?.startsWith("/") || !URL.canParse(value, origin)) return "/";
+  const url = new URL(value, origin);
+  if (url.origin !== origin) return "/";
+  const path = url.pathname;
+  if (["/", "/run", "/surfaces", "/coverage", "/architecture"].includes(path) ||
+      (hasFactors && path === settingsPath) || path.startsWith("/v/")) return path + url.search;
+  return "/";
+}
+
+function loginLink(path, destination) {
+  return destination === "/" ? path : path + "?returnTo=" + encodeURIComponent(destination);
+}
+
 export function createAccessGate({ origin, google, operators, factors, hasDomains = false, clock = Date.now }) {
   const sessions = new Map(), ids = new Set(operators.map(user => user.id));
   const subjects = new Map(operators.map(user => [user.googleSubject, user.id]));
@@ -39,6 +54,7 @@ export function createAccessGate({ origin, google, operators, factors, hasDomain
     }
     const active = current() ? session : undefined;
     const ready = active?.stage === "ready", path = url.pathname;
+    const returnTo = active?.returnTo ?? consoleDestination(url.searchParams.get("returnTo"), origin, factors);
     const settings = path === settingsPath || path.startsWith(settingsPath + "/");
     if (ready && !settings && !path.startsWith("/auth/")) return true;
     res.setHeader("Cache-Control", "no-store");
@@ -48,7 +64,12 @@ export function createAccessGate({ origin, google, operators, factors, hasDomain
     const googleForm = google && [loginPath, "/auth/register", "/auth/google"].includes(path);
     const formOrigins = googleForm ? "'self' https://accounts.google.com" : "'self'";
     res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'self'; font-src 'self'; form-action " + formOrigins + "; frame-ancestors 'none'; base-uri 'none'");
-    const html = (status, document) => res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(document);
+    const html = (status, document) => {
+      // Keep the destination with this tab's forms and retry links until a server-side session exists.
+      if (!ready && returnTo !== "/") document = document.replace(/(action|href)="(\/auth\/(?:google|register|login|totp|mfa(?:\/recovery)?))"/g,
+        (_, attr, route) => attr + '="' + loginLink(route, returnTo) + '"');
+      res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" }).end(document);
+    };
     const page = (status, body) => html(status, authPage(body, status));
     const redirect = location => res.writeHead(303, { Location: location }).end();
     const setCookie = (value, seconds) => res.setHeader("Set-Cookie", cookieName + "=" + value + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=" + seconds);
@@ -56,11 +77,16 @@ export function createAccessGate({ origin, google, operators, factors, hasDomain
       sessions.delete(id);
       if (sessions.size >= 512) { page(503, "時間をおいて再試行してください。"); return false; }
       const newId = random();
-      sessions.set(newId, { ...data, stage, expires, csrf: random() });
+      sessions.set(newId, { ...data, stage, expires, csrf: random(), returnTo: stage === "ready" ? undefined : returnTo });
       setCookie(newId, Math.ceil((expires - clock()) / 1000));
       return true;
     }
     const next = active?.stage === "enroll" ? settingsPath : active?.stage === "totp" ? proofPath : loginPath;
+    function goToLogin() {
+      const requested = req.method === "GET" && url.origin === origin ? consoleDestination(path + url.search, origin, factors) : "/";
+      if (active && requested !== "/" && (!active.returnTo || active.returnTo === "/")) active.returnTo = requested;
+      redirect(loginLink(next, active?.returnTo ?? requested));
+    }
     const recent = active && now - active.issued < 600_000;
     const needsId = !google && ids.size > 1;
 
@@ -115,29 +141,37 @@ export function createAccessGate({ origin, google, operators, factors, hasDomain
       const until = Math.min(identity.expires, now + 3600_000);
       const stage = !factors ? "ready" : factor.enrolled ? "totp" : "enroll";
       if (issue(stage, { user, version: factor?.version, issued: identity.issued, until }, stage === "ready" ? until : Math.min(until, now + 300_000))) {
-        redirect(stage === "ready" ? "/" : stage === "totp" ? proofPath : settingsPath);
+        redirect(stage === "ready" ? returnTo : stage === "totp" ? proofPath : settingsPath);
       }
     } else if (factors && settings) {
-      if (!active || (!ready && active.stage !== "enroll")) { redirect(next); return false; }
-      if (req.method === "GET" && path === settingsPath) { page(200, settingsPage(active, recent)); return false; }
+      if (!active || (!ready && active.stage !== "enroll")) { goToLogin(); return false; }
+      if (req.method === "GET" && path === settingsPath) {
+        if (ready) delete active.seed;
+        page(200, settingsPage(active, recent)); return false;
+      }
       if (req.method !== "POST" || ![startPath, confirmPath, renewPath].includes(path)) { page(404, retryLink); return false; }
       const form = await readForm(req);
       if (!current() || clock() - active.issued >= 600_000 || form?.get("csrf") !== active.csrf) {
         page(403, "もう一度ログインしてください。" + logoutForm); return false;
       }
-      if (path === startPath && active.stage === "enroll") {
+      const code = form.get("code") ?? "";
+      if (path === startPath) {
+        if (ready && !active.usedRecovery) {
+          const proof = factors.prove({ id: active.user, version: active.version, code, recovery: code.length === 39, now: clock() });
+          if (proof.status !== 200) { rejected(proof, settingsPath); return false; }
+        }
         const seed = new Secret({ size: 20 }).base32;
         active.seed = seed;
-        page(200, enrollPage(active.user, seed, active.csrf)); return false;
+        page(200, enrollPage(active.user, seed, active.csrf, ready)); return false;
       }
-      const confirm = path === confirmPath && active.stage === "enroll" && active.seed;
+      const confirm = path === confirmPath && active.seed;
       if (!confirm && !(path === renewPath && ready)) { page(403, retryLink); return false; }
-      const code = form.get("code") ?? "";
-      const proof = factors.prove({ id: active.user, version: active.version, action: confirm ? "confirm" : "renew",
+      const action = confirm ? (ready ? "replace" : "confirm") : "renew";
+      const proof = factors.prove({ id: active.user, version: active.version, action,
         seed: active.seed, code, recovery: !confirm && code.length === 39, now: clock() });
       if (proof.status !== 200) { rejected(proof, settingsPath); return false; }
       if (issue("ready", { user: active.user, version: proof.version, issued: active.issued, until: active.until }, active.until)) {
-        page(200, recoveryCodesPage(proof.codes));
+        page(200, recoveryCodesPage(proof.codes, ready ? "/" : returnTo));
       }
     } else if (factors && req.method === "GET" && [proofPath, recoveryPath].includes(path)) {
       if (ready) redirect("/");
@@ -153,7 +187,7 @@ export function createAccessGate({ origin, google, operators, factors, hasDomain
         code: form.get("code") ?? "", recovery: path === recoveryPath, now: clock() });
       if (proof.status !== 200) { rejected(proof, path === recoveryPath ? recoveryPath : proofPath); return false; }
       const until = google ? active.until : clock() + 3600_000;
-      if (issue("ready", { user, version: proof.version, issued: google ? active.issued : clock(), until }, until)) redirect("/");
+      if (issue("ready", { user, version: proof.version, issued: google ? active.issued : clock(), until, usedRecovery: path === recoveryPath }, until)) redirect(returnTo);
     } else if (req.method === "POST" && path === "/auth/logout") {
       sessions.delete(id); setCookie("", 0); redirect(loginPath);
     } else if (settings || path.startsWith("/auth/")) {
@@ -163,12 +197,12 @@ export function createAccessGate({ origin, google, operators, factors, hasDomain
       res.writeHead(partial ? 403 : 401, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify(
         partial ? { error: "二要素認証が必要です。", details: { mfa: active.stage === "enroll" ? "enrollment_required" : "verification_required", next } } :
           { error: "ログインしてください。" }));
-    } else redirect(next);
+    } else goToLogin();
     return false;
 
     function rejected(proof, back) {
       if (proof.retry) res.setHeader("Retry-After", proof.retry);
-      if (path === confirmPath) { page(proof.status, enrollmentRetryPage(active.csrf, proof.retry)); return; }
+      if (path === confirmPath) { page(proof.status, enrollmentRetryPage(active.csrf, proof.retry, ready)); return; }
       page(proof.status, (proof.retry ? "しばらく待ってから再試行してください。" : "入力を確認してください。") + '<p><a href="' + back + '">戻る</a></p>');
     }
   };

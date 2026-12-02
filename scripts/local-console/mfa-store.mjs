@@ -66,8 +66,12 @@ export function openFactors(file, operators) {
           CREATE TABLE recovery (id TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(id,hash));`);
         sql("INSERT INTO metadata VALUES(?)").run(digest(key));
       }
+      // 初期設定の鍵と、利用者が後から変更した端末の鍵を区別する。
+      if (!sql("PRAGMA table_info(factors)").all().some(column => column.name === "bootstrap_hash")) {
+        db.exec("ALTER TABLE factors ADD COLUMN bootstrap_hash TEXT");
+      }
       for (const { id, googleSubject, totpSecret } of operators) {
-        let saved = sql("SELECT subject, seed FROM factors WHERE id=?").get(id);
+        let saved = sql("SELECT subject, seed, bootstrap_hash FROM factors WHERE id=?").get(id);
         if (googleSubject) {
           const linked = sql("SELECT id, seed FROM factors WHERE subject=?").get(googleSubject);
           if (linked && linked.id !== id) {
@@ -82,7 +86,10 @@ export function openFactors(file, operators) {
         if (saved?.subject && googleSubject && saved.subject !== googleSubject) throw Error("登録済みの利用者と Google アカウントが一致しません。");
         if (!saved) sql("INSERT INTO factors(id,subject) VALUES(?,?)").run(id, googleSubject ?? null);
         else if (!saved.subject && googleSubject) sql("UPDATE factors SET subject=? WHERE id=?").run(googleSubject, id);
-        if (totpSecret && saved?.seed && unseal(key, id, saved.seed) !== totpSecret) throw Error("登録済みの認証アプリと設定の鍵が一致しません。");
+        if (totpSecret && saved?.bootstrap_hash !== digest(totpSecret)) {
+          if (saved?.seed && unseal(key, id, saved.seed) !== totpSecret) throw Error("登録済みの認証アプリと設定の鍵が一致しません。");
+          sql("UPDATE factors SET bootstrap_hash=? WHERE id=?").run(digest(totpSecret), id);
+        }
         if (totpSecret && !saved?.seed) {
           const used = id === "operator" && existsSync(file + ".totp-used") ? readdirSync(file + ".totp-used").filter(n => /^\d{1,12}$/.test(n)) : [];
           const last = used.reduce((max, name) => Math.max(max, Number(name)), -1);
@@ -114,17 +121,18 @@ export function openFactors(file, operators) {
     status(id) {
       return sql("SELECT version, seed IS NOT NULL AS enrolled FROM factors WHERE id=?").get(id);
     },
-    // confirm の seed は、このブラウザーが本人確認後に開始した登録試行からだけ渡す。
+    // 新しい鍵は、このブラウザーが本人確認後に開始した登録・変更からだけ渡す。
     prove({ id, version, code, now, action = "verify", seed, recovery = false }) {
       return transaction(() => {
         const row = sql("SELECT * FROM factors WHERE id=?").get(id);
         if (!row || row.version !== version || (action === "confirm" ? !!row.seed : !row.seed)) return { status: 401 };
         if (row.locked_until > now) return { status: 429, retry: Math.ceil((row.locked_until - now) / 1000) };
-        let step = row.step, valid = false;
-        if (recovery) {
+        const newSeed = action === "confirm" || action === "replace";
+        let step = newSeed ? -1 : row.step, valid = false;
+        if (recovery && !newSeed) {
           valid = recoveryPattern.test(code) && sql("DELETE FROM recovery WHERE id=? AND hash=?").run(id, digest(code)).changes === 1;
         } else {
-          const candidate = matchedStep(action === "confirm" ? seed : unseal(key, id, row.seed), code, now);
+          const candidate = matchedStep(newSeed ? seed : unseal(key, id, row.seed), code, now);
           if (candidate > step) { step = candidate; valid = true; }
         }
         if (!valid) {
@@ -135,7 +143,7 @@ export function openFactors(file, operators) {
         }
         const next = version + Number(action !== "verify");
         sql("UPDATE factors SET seed=?,step=?,version=?,failures=0,locked_until=0 WHERE id=?")
-          .run(action === "confirm" ? seal(key, id, seed) : row.seed, step, next, id);
+          .run(newSeed ? seal(key, id, seed) : row.seed, step, next, id);
         return { status: 200, version: next, codes: action === "verify" ? undefined : newCodes(id) };
       });
     },
