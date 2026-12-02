@@ -4,7 +4,7 @@ import { URL, URLSearchParams } from "node:url";
 import { Secret } from "otpauth";
 import { normalizeEmail } from "./google-login.mjs";
 import { authPage, loginPath, settingsPath, proofPath, recoveryPath, startPath, confirmPath, renewPath,
-  googleLoginPage, logoutForm, retryLink, proofPage, settingsPage, enrollPage, recoveryCodesPage } from "./mfa-pages.mjs";
+  googleLoginPage, registrationError, logoutForm, retryLink, proofPage, settingsPage, enrollPage, enrollmentRetryPage, recoveryCodesPage } from "./mfa-pages.mjs";
 
 async function readForm(req, limit = 512) {
   if (req.headers["content-type"]?.split(";")[0] !== "application/x-www-form-urlencoded") return null;
@@ -20,10 +20,10 @@ async function readForm(req, limit = 512) {
   return form;
 }
 
-export function createAccessGate({ origin, google, operators, factors, allowDomainUsers = false, clock = Date.now }) {
+export function createAccessGate({ origin, google, operators, factors, hasDomains = false, clock = Date.now }) {
   const sessions = new Map(), ids = new Set(operators.map(user => user.id));
   const subjects = new Map(operators.map(user => [user.googleSubject, user.id]));
-  const domainOnly = allowDomainUsers && operators.length === 0;
+  const domainOnly = hasDomains && operators.length === 0;
   const cookieName = "__Host-lakda-" + (new URL(origin).port || "443");
   const random = () => randomBytes(32).toString("base64url");
   return async function authorize(req, res, url) {
@@ -73,7 +73,7 @@ export function createAccessGate({ origin, google, operators, factors, allowDoma
         // Unauthenticated page views must not consume slots in the bounded session store.
         const csrf = active?.csrf ?? loginNonce ?? random();
         if (!active) setCookie("login." + csrf, 300);
-        html(200, googleLoginPage(csrf, !!register));
+        html(200, googleLoginPage(csrf, !!register, hasDomains));
       } else page(200, proofPage(false, needsId));
     } else if (google && ((path === "/auth/google" && ["GET", "POST"].includes(req.method)) || (register && req.method === "POST"))) {
       let email;
@@ -97,7 +97,10 @@ export function createAccessGate({ origin, google, operators, factors, allowDoma
       sessions.delete(id);
       let identity;
       try { identity = await google.complete(active.attempt, url.searchParams); }
-      catch { page(401, "Google ログインを確認できませんでした。" + retryLink); return false; }
+      catch {
+        page(401, active.attempt.registrationEmail ? registrationError(hasDomains) : "Google ログインを確認できませんでした。" + retryLink);
+        return false;
+      }
       let user = subjects.get(identity.subject);
       if (!user && domainOnly) {
         // 静的な利用者 ID には使えない区切りを使い、Google の sub ごとに固定する。
@@ -105,7 +108,10 @@ export function createAccessGate({ origin, google, operators, factors, allowDoma
         user = factors ? factors.resolveGoogleUser(identity.subject, domainId) : domainId;
       }
       const factor = user && factors?.status(user);
-      if (!user || (factors && !factor)) { page(401, "このアカウントでは利用できません。" + retryLink); return false; }
+      if (!user || (factors && !factor)) {
+        page(401, active.attempt.registrationEmail ? registrationError(hasDomains) : "このアカウントでは利用できません。" + retryLink);
+        return false;
+      }
       const until = Math.min(identity.expires, now + 3600_000);
       const stage = !factors ? "ready" : factor.enrolled ? "totp" : "enroll";
       if (issue(stage, { user, version: factor?.version, issued: identity.issued, until }, stage === "ready" ? until : Math.min(until, now + 300_000))) {
@@ -162,6 +168,7 @@ export function createAccessGate({ origin, google, operators, factors, allowDoma
 
     function rejected(proof, back) {
       if (proof.retry) res.setHeader("Retry-After", proof.retry);
+      if (path === confirmPath) { page(proof.status, enrollmentRetryPage(active.csrf, proof.retry)); return; }
       page(proof.status, (proof.retry ? "しばらく待ってから再試行してください。" : "入力を確認してください。") + '<p><a href="' + back + '">戻る</a></p>');
     }
   };

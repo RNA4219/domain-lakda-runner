@@ -168,6 +168,14 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
                 await checkPortalLayout(page, "google-login");
                 const styles = await api.get(origin + "/assets/article.css");
                 expect(hash(await styles.body())).toBe("2ef10d761eb5d3ca5847659931d594191207025f2bedc8749abc4765d8dbdfac");
+                await page.emulateMedia({ forcedColors: "active" });
+                const loginButton = page.getByRole("button", { name: "Googleでログイン" });
+                await loginButton.hover();
+                expect(await loginButton.evaluate(el => {
+                  const style = el.ownerDocument.defaultView.getComputedStyle(el);
+                  return style.color !== style.backgroundColor;
+                })).toBe(true);
+                await page.emulateMedia({ forcedColors: "none" });
                 expect((await api.get(origin + "/assets/fonts/noto-sans-jp-" + "0".repeat(64) + ".woff2")).status()).toBe(404);
                 const csrf = await page.locator('input[name="csrf"]').inputValue();
                 const start = (site, token) => api.post(origin + "/auth/google", { headers: { Origin: site }, form: { csrf: token }, maxRedirects: 0 });
@@ -257,12 +265,13 @@ test("許可ドメインの利用者がメールから新規登録し、次回�
       return page.goto(googleReplyUrl(origin, destination, sub));
     }
 
-    async function register(sub) {
+    async function register(sub, email = "member@example.org") {
       await page.goto(origin + "/auth/login");
       await page.getByRole("link", { name: "新規登録" }).click();
       await expect(page).toHaveURL(origin + "/auth/register");
-      await page.getByLabel("メールアドレス").fill("member@example.org");
-      return submitGoogle("/auth/register", "Googleで新規登録", sub, "member@example.org");
+      await expect(page.getByText(/登録が許可されたドメイン/)).toBeVisible();
+      await page.getByLabel("メールアドレス").fill(email);
+      return submitGoogle("/auth/register", "Googleで新規登録", sub, email);
     }
 
     await withConsole({ config, port, credentials, ...tls, sso: true, auth: true }, async () => {
@@ -278,18 +287,39 @@ test("許可ドメインの利用者がメールから新規登録し、次回�
       expect((await register("another-member")).status()).toBe(401);
       expect((await api.get(origin + "/api/suites")).status()).toBe(401);
 
-      await register("domain-member");
+      expect((await register("external-member", "member@example.net")).status()).toBe(401);
+      await expect(page.getByRole("alert")).toContainText("登録が許可されたドメイン");
+      await page.getByRole("link", { name: "メールアドレスを入力し直す" }).click();
+      await page.getByLabel("メールアドレス").fill("member@example.org");
+      await submitGoogle("/auth/register", "Googleで新規登録", "domain-member", "member@example.org");
       await expect(page).toHaveURL(origin + "/web/security");
       const blocked = await api.get(origin + "/api/suites");
       expect(blocked.status()).toBe(403);
       expect((await blocked.json()).details.mfa).toBe("enrollment_required");
       await page.getByRole("button", { name: "登録を開始" }).click();
       const totp = new TOTP({ secret: await page.locator("pre").innerText() });
-      await page.getByLabel("認証アプリの6桁のコード").fill(totp.generate());
+      const codeInput = page.getByLabel("認証アプリの6桁のコード");
+      const wrongCode = ["000000", "111111", "222222", "333333"].find(token => totp.validate({ token, window: 1 }) === null);
+      await codeInput.fill(wrongCode);
+      await page.getByRole("button", { name: "登録を確定" }).click();
+      await expect(page.getByRole("heading", { name: "認証アプリを登録" })).toBeVisible();
+      await expect(codeInput).toBeFocused();
+      await expect(codeInput).toHaveAccessibleDescription(/6桁のコードを入力し直して/);
+      await codeInput.fill(totp.generate());
       await page.getByRole("button", { name: "登録を確定" }).click();
       await expect(page.getByRole("heading", { name: "回復コードを保存" })).toBeVisible();
       expect((await api.get(origin + "/api/suites")).status()).toBe(200);
-      await page.goto(origin + "/");
+      const codes = await page.locator(".mfa-recovery li code").allTextContents();
+      expect(new Set(codes).size).toBe(10);
+      const pendingDownload = page.waitForEvent("download");
+      await page.getByRole("link", { name: "回復コードをダウンロード" }).click();
+      const download = await pendingDownload;
+      expect(download.suggestedFilename()).toBe("lakda-recovery-codes.txt");
+      const contents = await readFile(await download.path(), "utf8");
+      expect(contents === codes.join("\n") + "\n").toBe(true);
+      await download.delete();
+      await expect(page.getByRole("heading", { name: "回復コードを保存" })).toBeVisible();
+      await page.getByRole("link", { name: "控えたのでコンソールへ進む" }).click();
       await page.getByRole("button", { name: "ログアウト" }).click();
       await expect(page).toHaveURL(origin + "/auth/login");
 

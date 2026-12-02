@@ -65,5 +65,5 @@ export async function loadConsoleAccess(options, port, env = process.env) {
     }
   }
   return { origin, tls, hasFactors: !!factors,
-    authorize: createAccessGate({ origin, google, operators, factors, allowDomainUsers: hasDomains && !operators.length }) };
+    authorize: createAccessGate({ origin, google, operators, factors, hasDomains }) };
 }
