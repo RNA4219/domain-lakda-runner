@@ -21,8 +21,23 @@ function render(name, fields) {
 const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const escape = value => value.replace(/[&<>"']/g, char => entities[char]);
 
-export function googleLoginPage(csrf) {
+export function googleLoginPage(csrf, register = false, hasDomains = false) {
+  if (register) {
+    const email = '<label>メールアドレス<input type="email" name="email" autocomplete="email" required></label>';
+    const hint = hasDomains ? "登録が許可されたドメインのメールアドレスを入力し、次の画面で同じ Google アカウントを選んでください。" :
+      "利用する Google アカウントのメールアドレスを入力してください。";
+    return authPage('<h1>新規登録</h1><p>' + hint + '</p>' +
+      form("/auth/register", email, "Googleで新規登録", csrf) +
+      '<p><a href="/auth/login">登録済みの方はログイン</a></p>');
+  }
   return render("login", { csrf: escape(csrf) });
+}
+
+export function registrationError(hasDomains) {
+  const account = hasDomains ? "登録が許可されたドメインのメールアドレス" : "利用するメールアドレス";
+  return '<h1>新規登録</h1><p role="alert">登録を完了できませんでした。' + account +
+    'を入力し、同じ Google アカウントを選んでください。</p>' +
+    '<p><a href="/auth/register">メールアドレスを入力し直す</a></p>' + retryLink;
 }
 export function authPage(body, status) {
   const title = body.match(/^<h1>([^<]+)<\/h1>/)?.[1] ?? "ログイン";
@@ -37,13 +52,16 @@ function form(path, fields, button, csrf) {
     '<button type="submit" class="login-submit">' + button + '</button></form>';
 }
 const authLogout = form("/auth/logout", "", "ログアウト");
-const otpField = '<label>認証アプリの6桁のコード<input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" minlength="6" pattern="[0-9]{6}" required></label>';
+function otpField(invalid = false) {
+  const hint = invalid ? ' aria-invalid="true" aria-describedby="code-error" autofocus' : "";
+  return '<label>認証アプリの6桁のコード<input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" minlength="6" pattern="[0-9]{6}" required' + hint + '></label>';
+}
 
 export function proofPage(recovery, needsId, signedIn) {
   const account = needsId ? '<label>利用者 ID<input name="operator" autocomplete="username" required maxlength="64"></label>' : "";
   const heading = recovery ? '<h1>回復コード</h1><p>登録時に保存した未使用のコードを入力してください。</p>' :
     '<h1>認証コードを入力</h1><p>Google Authenticatorなどの認証アプリを開いてください。</p>';
-  const field = recovery ? '<label>回復コード<input name="code" type="text" inputmode="text" autocomplete="one-time-code" maxlength="39" required></label>' : otpField;
+  const field = recovery ? '<label>回復コード<input name="code" type="text" inputmode="text" autocomplete="one-time-code" maxlength="39" required></label>' : otpField();
   const alternate = recovery ? '<p><a href="/auth/mfa">6桁コードで認証</a></p>' : '<p><a href="/auth/mfa/recovery">認証アプリを使えない場合</a></p>';
   return heading + form(recovery ? recoveryPath : "/auth/totp", account + field, "ログイン") + alternate + (signedIn ? authLogout : "");
 }
@@ -55,7 +73,7 @@ export function settingsPage(session, recent) {
   if (!recent) {
     body += '<p>設定を変更するには、ログアウトしてもう一度ログインしてください。</p>';
   } else if (enroll) {
-    if (session.seed) body += form(confirmPath, otpField, "登録を確定", session.csrf) +
+    if (session.seed) body += form(confirmPath, otpField(), "登録を確定", session.csrf) +
       '<p>登録キーを保存し忘れた場合は、登録をやり直してください。</p>';
     body += form(startPath, "", session.seed ? "新しい QR コードでやり直す" : "登録を開始", session.csrf);
   } else {
@@ -88,9 +106,19 @@ function qrSvg(uri) {
 
 export function enrollPage(id, seed, csrf) {
   const uri = new TOTP({ issuer: "Lakda", label: id, secret: seed, algorithm: "SHA1", digits: 6, period: 30 }).toString();
-  return render("enroll", { qr: qrSvg(uri), account: escape("Lakda " + id), seed: escape(seed), form: form(confirmPath, otpField, "登録を確定", csrf) });
+  return render("enroll", { qr: qrSvg(uri), account: escape("Lakda " + id), seed: escape(seed), form: form(confirmPath, otpField(), "登録を確定", csrf) });
+}
+
+export function enrollmentRetryPage(csrf, retry) {
+  const message = retry ? "時間をおいて、認証アプリに表示される新しい6桁のコードを入力してください。" :
+    "コードを確認できませんでした。認証アプリに現在表示されている6桁のコードを入力し直してください。";
+  return '<h1>認証アプリを登録</h1><p role="alert" id="code-error">' + message + '</p>' +
+    form(confirmPath, otpField(true), "登録を確定", csrf) + '<p><a href="/web/security">設定へ戻る</a></p>';
 }
 
 export function recoveryCodesPage(codes) {
-  return render("recovery-codes", { list: codes.map(code => '<li><code>' + escape(code) + '</code></li>').join("") });
+  return render("recovery-codes", {
+    list: codes.map(code => '<li><code>' + escape(code) + '</code></li>').join(""),
+    downloadUrl: "data:text/plain;charset=utf-8," + encodeURIComponent(codes.join("\n") + "\n"),
+  });
 }

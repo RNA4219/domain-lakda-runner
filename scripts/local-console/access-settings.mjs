@@ -24,10 +24,15 @@ export async function loadConsoleAccess(options, port, env = process.env) {
   try { credentials = JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, "")); }
   catch { throw Error("コンソールの認証設定ファイルを読み込めません。"); }
   if (!credentials || typeof credentials !== "object" || Array.isArray(credentials)) throw Error("認証設定を確認してください。");
-  const legacy = credentials.operators === undefined;
-  if (!legacy && ("googleSubject" in credentials || "totpSecret" in credentials)) throw Error("利用者の設定形式が混在しています。");
-  const operators = legacy ? [{ id: "operator", googleSubject: credentials.googleSubject, totpSecret: credentials.totpSecret }] : credentials.operators;
-  if (!Array.isArray(operators) || !operators.length) throw Error("operators に利用者を登録してください。");
+  const hasDomains = Object.hasOwn(credentials, "googleAllowedEmailDomains");
+  if (hasDomains && !options.sso) throw Error("googleAllowedEmailDomains を使うには Google SSO を有効にしてください。");
+  const hasLegacyUser = "googleSubject" in credentials || "totpSecret" in credentials;
+  let operators = credentials.operators;
+  if (operators === undefined) {
+    operators = hasDomains && !hasLegacyUser ? [] :
+      [{ id: "operator", googleSubject: credentials.googleSubject, totpSecret: credentials.totpSecret }];
+  } else if (hasLegacyUser) throw Error("利用者の設定形式が混在しています。");
+  if (!Array.isArray(operators) || (!operators.length && !hasDomains)) throw Error("operators に利用者を登録してください。");
   const ids = new Set(), subjects = new Set(), seeds = new Set();
   for (const user of operators) {
     if (!user || typeof user.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(user.id) || ids.has(user.id)) throw Error("利用者 ID が不正または重複しています。");
@@ -41,14 +46,15 @@ export async function loadConsoleAccess(options, port, env = process.env) {
       seeds.add(user.totpSecret);
     }
   }
+  const google = options.sso && googleLogin({
+    clientId: required(credentials.googleClientId, "googleClientId"),
+    clientSecret: required(credentials.googleClientSecret, "googleClientSecret"), callback: origin + "/auth/google/callback",
+    allowedEmailDomains: credentials.googleAllowedEmailDomains,
+  });
   const tls = {
     cert: await readFile(required(env.LAKDA_CONSOLE_TLS_CERT, "LAKDA_CONSOLE_TLS_CERT")),
     key: await readFile(required(env.LAKDA_CONSOLE_TLS_KEY, "LAKDA_CONSOLE_TLS_KEY")),
   };
-  const google = options.sso && googleLogin({
-    clientId: required(credentials.googleClientId, "googleClientId"),
-    clientSecret: required(credentials.googleClientSecret, "googleClientSecret"), callback: origin + "/auth/google/callback",
-  });
   let factors;
   if (options.auth) {
     const { openFactors } = await import("./mfa-store.mjs");
@@ -58,5 +64,6 @@ export async function loadConsoleAccess(options, port, env = process.env) {
       throw Error("Auth 単独で使うには、認証アプリを登録するか利用者専用の totpSecret を用意してください。");
     }
   }
-  return { origin, tls, hasFactors: !!factors, authorize: createAccessGate({ origin, google, operators, factors }) };
+  return { origin, tls, hasFactors: !!factors,
+    authorize: createAccessGate({ origin, google, operators, factors, hasDomains }) };
 }

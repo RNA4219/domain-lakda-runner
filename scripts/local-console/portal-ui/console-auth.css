@@ -1,0 +1,14 @@
+@media (prefers-color-scheme: dark) {
+  .mfa-card .login-form input:not([type="hidden"]) { border-color: var(--muted); }
+}
+
+@media (forced-colors: active) {
+  body.login-page button.login-submit,
+  body.login-page button.login-submit:hover {
+    background: ButtonFace;
+    color: ButtonText;
+    border-color: ButtonText;
+  }
+  body.login-page button.login-submit:hover { text-decoration: underline; }
+  .mfa-card .login-form input:not([type="hidden"]) { border-color: CanvasText; }
+}

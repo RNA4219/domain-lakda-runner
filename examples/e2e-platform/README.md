@@ -49,11 +49,23 @@ Ctrl+C で終了します。もう一度 `npm run platform` を実行すると�
    }
    ```
 
-   `id` は英数字・ハイフン・アンダースコア64文字以内の、変更しない利用者 ID です。`googleSubject` は Google の署名済み ID トークンで確認した本人の `sub` を指定します。設定した利用者だけが操作できます。単独利用者用の従来の JSON（最上位の `googleSubject` または `totpSecret`）も利用者 ID `operator` として読み込みます。
+   `id` は英数字・ハイフン・アンダースコア64文字以内の、変更しない利用者 ID です。`googleSubject` は Google の署名済み ID トークンで確認した本人の `sub` を指定します。単独利用者用の従来の JSON（最上位の `googleSubject` または `totpSecret`）も利用者 ID `operator` として読み込みます。
+
+   **所属ドメインで許可する場合**は、同じ認証設定ファイルで `operators` の代わりに許可するドメインを指定します。次の例では、2つのドメインのいずれかに所属すると Google が確認した利用者が登録・ログインできます。
+
+   ```json
+   {
+     "googleClientId": "<Google のウェブアプリ用クライアント ID>",
+     "googleClientSecret": "<クライアントシークレット>",
+     "googleAllowedEmailDomains": ["example.org", "team.example.net"]
+   }
+   ```
+
+   ドメインは大文字・小文字を区別せず、名前全体で照合します。サブドメインを許可するには、その名前も列挙してください。`operators` と `googleAllowedEmailDomains` を併記すると、個別アカウントとドメインの両方を照合します。Google Workspace では確認済みメールアドレスのドメインと Google が証明した所属ドメイン（`hd`）が一致する必要があります。`gmail.com` を単独で指定すると、個人用 Gmail アカウントも広く許可されます。
 
 3. SSO では Google Cloud の承認済みリダイレクト URI に `https://localhost:18872/auth/google/callback` を登録します。`--port` でポートを変える場合は、登録した URI も合わせます。[Google の OpenID Connect 設定手順](https://developers.google.com/identity/openid-connect/openid-connect)
-4. `--sso --auth` で起動し、Google でログインします。初回は「登録を開始」を押し、自分の認証アプリで QR を読むか、表示された鍵を手入力します。6桁コードで登録を確定し、表示された10個の回復コードを認証アプリとは別の場所に保管します。以後は Google ログインの後に6桁コードを入力します。「認証アプリを使えない場合」から未使用の回復コードでもログインできます。
-5. Auth 単独でも、同じ設定ファイルと登録済みのアプリを使えます。利用者が複数いる場合は `id` とコードを入力します。最初から Google を使わない場合は、各利用者の `totpSecret` に専用の20バイトの乱数（Base32・大文字32文字）を用意し、同じ鍵を本人のアプリに登録します。方式は SHA-1、6桁、30秒です。下のコマンドは単独利用者用の JSON を新規作成します。
+4. `--sso --auth` で起動し、ログイン画面の「新規登録」を開きます。メールアドレスを入力して「Googleで新規登録」を押し、同じアカウントで本人確認を済ませます。次に「登録を開始」で自分の認証アプリに QR を読み込むか、表示された鍵を手入力します。アプリに表示される6桁コードで登録を確定し、表示された10個の回復コードを認証アプリとは別の場所に保管します。以後は「Googleでログイン」の後に6桁コードを入力します。「認証アプリを使えない場合」から未使用の回復コードでもログインできます。
+5. Auth 単独では、個別に設定した利用者が登録済みの認証アプリを使えます。利用者が複数いる場合は `id` とコードを入力します。`googleAllowedEmailDomains` を指定した構成は、所属確認のため SSO を有効にして起動してください。最初から Google を使わない場合は、各利用者の `totpSecret` に専用の20バイトの乱数（Base32・大文字32文字）を用意し、同じ鍵を本人のアプリに登録します。方式は SHA-1、6桁、30秒です。下のコマンドは単独利用者用の JSON を新規作成します。
 
    ```sh
    node --input-type=module -e "import {Secret} from 'otpauth'; import {writeFileSync} from 'node:fs'; writeFileSync(process.env.LAKDA_CONSOLE_CREDENTIALS,JSON.stringify({totpSecret:new Secret({size:20}).base32}),{flag:'wx',mode:0o600})"

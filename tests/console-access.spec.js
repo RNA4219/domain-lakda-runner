@@ -81,9 +81,7 @@ async function withConsole({ config, port, credentials, cert, key, sso, auth }, 
   } finally { child.kill(); await closed; }
 }
 
-async function googleCallback(api, origin, sub, invalid = "") {
-  const begin = await api.get(origin + "/auth/google", { maxRedirects: 0 });
-  const dest = new URL(begin.headers().location);
+function googleReplyUrl(origin, dest, sub, invalid = "") {
   expect(dest.origin).toBe("https://accounts.google.com");
   expect(dest.searchParams.get("redirect_uri")).toBe(origin + "/auth/google/callback");
   expect(dest.searchParams.get("code_challenge_method")).toBe("S256");
@@ -91,7 +89,13 @@ async function googleCallback(api, origin, sub, invalid = "") {
   url.searchParams.set("state", invalid === "state" ? "wrong" : dest.searchParams.get("state"));
   url.searchParams.set("code", Buffer.from(JSON.stringify({ sub, invalid, nonce: invalid === "nonce" ? "other" : dest.searchParams.get("nonce"),
     challenge: dest.searchParams.get("code_challenge") })).toString("base64url"));
-  return api.get(url.href, { maxRedirects: 0 });
+  return url.href;
+}
+
+async function googleCallback(api, origin, sub, invalid = "") {
+  const begin = await api.get(origin + "/auth/google", { maxRedirects: 0 });
+  const reply = googleReplyUrl(origin, new URL(begin.headers().location), sub, invalid);
+  return api.get(reply, { maxRedirects: 0 });
 }
 
 async function checkPortalLayout(page, name) {
@@ -164,6 +168,14 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
                 await checkPortalLayout(page, "google-login");
                 const styles = await api.get(origin + "/assets/article.css");
                 expect(hash(await styles.body())).toBe("2ef10d761eb5d3ca5847659931d594191207025f2bedc8749abc4765d8dbdfac");
+                await page.emulateMedia({ forcedColors: "active" });
+                const loginButton = page.getByRole("button", { name: "Googleでログイン" });
+                await loginButton.hover();
+                expect(await loginButton.evaluate(el => {
+                  const style = el.ownerDocument.defaultView.getComputedStyle(el);
+                  return style.color !== style.backgroundColor;
+                })).toBe(true);
+                await page.emulateMedia({ forcedColors: "none" });
                 expect((await api.get(origin + "/assets/fonts/noto-sans-jp-" + "0".repeat(64) + ".woff2")).status()).toBe(404);
                 const csrf = await page.locator('input[name="csrf"]').inputValue();
                 const start = (site, token) => api.post(origin + "/auth/google", { headers: { Origin: site }, form: { csrf: token }, maxRedirects: 0 });
@@ -217,6 +229,136 @@ test("CLI の4通りで画面・API、Googleの本人確認、コード再利用
   } finally {
     await rm(secrets, { recursive: true, force: true });
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("許可ドメインの利用者がメールから新規登録し、次回は登録済みの認証アプリでログインする", async ({ browser }) => {
+  test.setTimeout(60_000);
+  await mkdir(resolve(".lakda"), { recursive: true });
+  const product = await mkdtemp(resolve(".lakda", "console-domains-"));
+  const secrets = await mkdtemp(join(tmpdir(), "lakda-domains-"));
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  try {
+    const config = await registeredProduct(product);
+    const tls = await testCertificate(secrets);
+    const port = await freePort(), origin = "https://localhost:" + port;
+    const domainPolicy = { googleClientId: "fixture-client", googleClientSecret: "fixture-client-secret",
+      googleAllowedEmailDomains: ["example.org"] };
+    const credentials = join(secrets, "domain.json");
+    await save(credentials, domainPolicy);
+    await expect(loadConsoleAccess({ sso: false, auth: true }, port, { LAKDA_CONSOLE_CREDENTIALS: credentials }))
+      .rejects.toThrow(/Google SSO/);
+    const page = await context.newPage(), api = context.request;
+
+    // フォームを実際に送信し、Google へ移動する手前の応答から固定の callback を返す。
+    async function submitGoogle(path, button, sub, email) {
+      const url = origin + path;
+      await page.route(url, route => route.fulfill({ contentType: "text/html", body: "" }), { times: 1 });
+      const [form] = await Promise.all([
+        page.waitForRequest(request => request.url() === url && request.method() === "POST"),
+        page.getByRole("button", { name: button }).click(),
+      ]);
+      const start = await api.fetch(form, { maxRedirects: 0 });
+      expect(start.status()).toBe(303);
+      const destination = new URL(start.headers().location);
+      expect(destination.searchParams.get("login_hint")).toBe(email);
+      return page.goto(googleReplyUrl(origin, destination, sub));
+    }
+
+    async function register(sub, email = "member@example.org") {
+      await page.goto(origin + "/auth/login");
+      await page.getByRole("link", { name: "新規登録" }).click();
+      await expect(page).toHaveURL(origin + "/auth/register");
+      await expect(page.getByText(/登録が許可されたドメイン/)).toBeVisible();
+      await page.getByLabel("メールアドレス").fill(email);
+      return submitGoogle("/auth/register", "Googleで新規登録", sub, email);
+    }
+
+    await withConsole({ config, port, credentials, ...tls, sso: true, auth: true }, async () => {
+      for (const path of ["/web/security", "/auth/mfa"]) {
+        await page.goto(origin + path);
+        await expect(page).toHaveURL(origin + "/auth/login");
+      }
+      for (const sub of ["external-member", "unverified-member", "different-workspace"]) {
+        expect((await googleCallback(api, origin, sub)).status()).toBe(401);
+        expect((await api.get(origin + "/api/suites")).status()).toBe(401);
+      }
+      // Google で選んだ別のアカウントも、入力したメールと同じ許可ドメインに属する。
+      expect((await register("another-member")).status()).toBe(401);
+      expect((await api.get(origin + "/api/suites")).status()).toBe(401);
+
+      expect((await register("external-member", "member@example.net")).status()).toBe(401);
+      await expect(page.getByRole("alert")).toContainText("登録が許可されたドメイン");
+      await page.getByRole("link", { name: "メールアドレスを入力し直す" }).click();
+      await page.getByLabel("メールアドレス").fill("member@example.org");
+      await submitGoogle("/auth/register", "Googleで新規登録", "domain-member", "member@example.org");
+      await expect(page).toHaveURL(origin + "/web/security");
+      const blocked = await api.get(origin + "/api/suites");
+      expect(blocked.status()).toBe(403);
+      expect((await blocked.json()).details.mfa).toBe("enrollment_required");
+      await page.getByRole("button", { name: "登録を開始" }).click();
+      const totp = new TOTP({ secret: await page.locator("pre").innerText() });
+      const codeInput = page.getByLabel("認証アプリの6桁のコード");
+      const wrongCode = ["000000", "111111", "222222", "333333"].find(token => totp.validate({ token, window: 1 }) === null);
+      await codeInput.fill(wrongCode);
+      await page.getByRole("button", { name: "登録を確定" }).click();
+      await expect(page.getByRole("heading", { name: "認証アプリを登録" })).toBeVisible();
+      await expect(codeInput).toBeFocused();
+      await expect(codeInput).toHaveAccessibleDescription(/6桁のコードを入力し直して/);
+      await codeInput.fill(totp.generate());
+      await page.getByRole("button", { name: "登録を確定" }).click();
+      await expect(page.getByRole("heading", { name: "回復コードを保存" })).toBeVisible();
+      expect((await api.get(origin + "/api/suites")).status()).toBe(200);
+      const codes = await page.locator(".mfa-recovery li code").allTextContents();
+      expect(new Set(codes).size).toBe(10);
+      const pendingDownload = page.waitForEvent("download");
+      await page.getByRole("link", { name: "回復コードをダウンロード" }).click();
+      const download = await pendingDownload;
+      expect(download.suggestedFilename()).toBe("lakda-recovery-codes.txt");
+      const contents = await readFile(await download.path(), "utf8");
+      expect(contents === codes.join("\n") + "\n").toBe(true);
+      await download.delete();
+      await expect(page.getByRole("heading", { name: "回復コードを保存" })).toBeVisible();
+      await page.getByRole("link", { name: "控えたのでコンソールへ進む" }).click();
+      await page.getByRole("button", { name: "ログアウト" }).click();
+      await expect(page).toHaveURL(origin + "/auth/login");
+
+      await register("domain-member");
+      await expect(page).toHaveURL(origin + "/auth/mfa");
+      await page.getByRole("button", { name: "ログアウト" }).click();
+      await submitGoogle("/auth/google", "Googleでログイン", "domain-member", null);
+      await expect(page).toHaveURL(origin + "/auth/mfa");
+      expect((await api.get(origin + "/api/suites")).status()).toBe(403);
+      // 同じ30秒内に再ログインしても、登録確定に使ったコードを再利用しない。
+      await page.getByLabel("認証アプリの6桁のコード").fill(totp.generate({ timestamp: Date.now() + 30_000 }));
+      await page.getByRole("button", { name: "ログイン" }).click();
+      await expect(page.getByRole("button", { name: "ログアウト" })).toBeVisible();
+      expect((await api.get(origin + "/api/suites")).status()).toBe(200);
+    });
+
+    await withConsole({ config, port, credentials, ...tls, sso: true, auth: false }, async () => {
+      expect((await googleCallback(api, origin, "external-member")).status()).toBe(401);
+      expect((await googleCallback(api, origin, "domain-member")).headers().location).toBe("/");
+      expect((await api.get(origin + "/api/suites")).status()).toBe(200);
+    });
+
+    const listed = join(secrets, "operators.json");
+    await save(listed, { ...domainPolicy, operators: [
+      { id: "member", googleSubject: "domain-member" }, { id: "external", googleSubject: "external-member" },
+    ] });
+    await withConsole({ config, port, credentials: listed, ...tls, sso: true, auth: true }, async () => {
+      for (const sub of ["external-member", "another-member"]) {
+        expect((await googleCallback(api, origin, sub)).status()).toBe(401);
+        expect((await api.get(origin + "/api/suites")).status()).toBe(401);
+      }
+      const member = await googleCallback(api, origin, "domain-member");
+      expect(member.status()).toBe(303);
+      expect(member.headers().location).toBe("/web/security");
+    });
+  } finally {
+    await context.close();
+    await rm(secrets, { recursive: true, force: true });
+    await rm(product, { recursive: true, force: true });
   }
 });
 
