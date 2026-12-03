@@ -102,6 +102,9 @@ async function checkPortalLayout(page, name) {
   const card = page.locator("body.login-page > main.login-main > section.login-card");
   await expect(card.locator("h1.login-title")).toBeVisible();
   await expect(card.locator(".login-brand")).toHaveText("Lakda");
+  const mark = card.locator(".login-brand .lakda-mark");
+  await expect(mark).toBeVisible();
+  expect(await mark.evaluate(el => el.ownerDocument.defaultView.getComputedStyle(el, "::before").clipPath)).toMatch(/^polygon\(/);
   await expect(card.locator("form.login-form button.login-submit").first()).toBeVisible();
   for (const [width, height] of [[1280, 800], [390, 844], [320, 640]]) {
     await page.setViewportSize({ width, height });

@@ -1,8 +1,25 @@
+.lakda-mark {
+  display: inline-flex;
+  flex: none;
+  padding: 4px;
+  background: #152638;
+}
+
+/* 結果画面のヘッダーと同じシンボルを、明るいカードでも読める配色で表示する。 */
+.lakda-mark::before {
+  content: "";
+  width: 23px;
+  height: 22px;
+  background: #ffe579;
+  clip-path: polygon(0 100%,0 52%,47% 0,76% 0,24% 58%,24% 77%,44% 77%,83% 33%,100% 33%,100% 48%,54% 100%);
+}
+
 @media (prefers-color-scheme: dark) {
   .mfa-card .login-form input:not([type="hidden"]) { border-color: var(--muted); }
 }
 
 @media (forced-colors: active) {
+  .lakda-mark::before { forced-color-adjust: none; background: CanvasText; }
   body.login-page button.login-submit,
   body.login-page button.login-submit:hover {
     background: ButtonFace;
